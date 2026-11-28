@@ -47,6 +47,7 @@
 #include "epd.h"
 #include "library.h"
 #include "personal.h"
+#include "words.h"
 
 // The packed reading library, embedded by src/library_blob.S.
 extern "C" const uint8_t pager_library_start[];
@@ -104,7 +105,7 @@ struct PendingFetch {
   bool preexisting;  // was already on the phone before the pager connected
 };
 
-static const char* const FIRMWARE_VERSION = "v2.7";
+static const char* const FIRMWARE_VERSION = "v2.8";
 
 // One write to the phone's control point, carried out by the Bluetooth task.
 struct BleRequest {
@@ -211,7 +212,8 @@ enum Screen {
   SCREEN_WAYPOINT,
   SCREEN_KNOTS,
   SCREEN_TODO,
-  SCREEN_GROUP
+  SCREEN_GROUP,
+  SCREEN_WRITE
 };
 static Screen g_screen = SCREEN_HOME;
 
@@ -3167,7 +3169,7 @@ int qrcodegen_getSize(const uint8_t qrcode[]);
 bool qrcodegen_getModule(const uint8_t qrcode[], int x, int y);
 }
 
-static const int TOOLS_COUNT = 9;
+static const int TOOLS_COUNT = 10;
 static const int GAMES_COUNT = 7;
 static int g_toolsSel = 0, g_toolsTop = 0, g_gamesSel = 0;
 
@@ -3265,7 +3267,7 @@ static bool isToolScreen() {
          g_screen == SCREEN_SNAKE || g_screen == SCREEN_2048 || g_screen == SCREEN_TOOLS || g_screen == SCREEN_TIMER || g_screen == SCREEN_STOPWATCH ||
          g_screen == SCREEN_REMOTE || g_screen == SCREEN_CARD || g_screen == SCREEN_ORACLE ||
          g_screen == SCREEN_DICE || g_screen == SCREEN_COIN || g_screen == SCREEN_WAYPOINTS ||
-         g_screen == SCREEN_WAYPOINT || g_screen == SCREEN_KNOTS || g_screen == SCREEN_TODO;
+         g_screen == SCREEN_WAYPOINT || g_screen == SCREEN_KNOTS || g_screen == SCREEN_TODO || g_screen == SCREEN_WRITE;
 }
 
 static String clockFace(int seconds) {
@@ -3324,6 +3326,7 @@ static String toolsLabel(int i) {
     case 5: return "Converter";
     case 6: return "Morse code";
     case 7: return g_waypointCount ? "Waypoints (" + String(g_waypointCount) + ")" : String("Waypoints");
+    case 8: return "Write a note";
     default: return "Games  >";
   }
 }
@@ -3338,6 +3341,423 @@ static bool isGameScreen() {
   return g_screen == SCREEN_SNAKE || g_screen == SCREEN_2048 || g_screen == SCREEN_HANGMAN ||
          g_screen == SCREEN_MINES || g_screen == SCREEN_ORACLE || g_screen == SCREEN_DICE ||
          g_screen == SCREEN_COIN;
+}
+
+// ---- Writing: four-group typing and a phrase builder ---------------------
+// Typing: the alphabet is split over four inputs (wheel up, wheel down, MENU,
+// EXIT). One press per letter says which group it is in, and the word list
+// works out the word. Phrases: ready-made lines with slots to scroll through.
+enum WriteMode : uint8_t { W_TYPE, W_PICK, W_MENU, W_SPELL, W_PHRASES, W_SLOT, W_DONE };
+static WriteMode g_wMode = W_TYPE;
+static String g_wText, g_wSpell, g_wNote;
+static uint8_t g_wSeq[14];
+static int g_wSeqLen = 0;
+static const char* g_wCand[8];
+static uint8_t g_wCandLen[8];
+static int g_wCandCount = 0;
+static int g_wSel = 0, g_wTop = 0, g_wChar = 1;
+static std::vector<String> g_wPhrases;
+struct WriteSlot {
+  String before;
+  std::vector<String> options;
+  int pick;
+};
+static std::vector<WriteSlot> g_wSlots;
+static String g_wTail;
+static int g_wSlotAt = 0;
+static const char WRITE_CHARS[] = " abcdefghijklmnopqrstuvwxyz0123456789'-@:/";
+static const char* const WRITE_GROUPS[4] = {"abcdef", "ghijklmn", "opqrs", "tuvwxyz"};
+static const int WRITE_MENU_COUNT = 10;
+static const char* const WRITE_MENU[WRITE_MENU_COUNT] = {
+    "Phrases", ".  full stop", ",  comma", "?  question mark", "!  exclamation mark",
+    "Delete last word", "Spell a word or number", "New line", "Save to My files", "Quit without saving"};
+static const char WRITE_PHRASES[] =
+    "On my way\n"
+    "Running [mins] min late\n"
+    "Be there in [mins] min\n"
+    "Meet at [home|work|the car|camp|the trailhead|the usual spot] at [time]\n"
+    "Back at [time]\n"
+    "Call me [when you can|now|tonight|tomorrow]\n"
+    "Where are you?\n"
+    "I'm at [home|work|the car|camp|the trailhead|the store]\n"
+    "Heading [home|back|out] now\n"
+    "Need [a ride|help|water|food|a break]\n"
+    "[Yes|No|OK|Maybe|Thanks|Sorry]\n"
+    "All good here\n"
+    "Can't talk, will call later\n";
+
+static int writeGroup(char c) {
+  if (c < 'a' || c > 'z') return -1;
+  return c <= 'f' ? 0 : c <= 'n' ? 1 : c <= 's' ? 2 : 3;
+}
+
+// Finds the most used words whose letters fall in the groups pressed so far:
+// words of exactly that length first, then longer ones that start that way.
+static void writeFind() {
+  g_wCandCount = 0;
+  if (!g_wSeqLen) return;
+  const char* longer[8];
+  uint8_t longerLen[8];
+  int nLonger = 0;
+  const char* p = WORD_LIST;
+  while (*p && g_wCandCount < 8) {
+    const char* start = p;
+    int letters = 0;
+    bool ok = true;
+    while (*p && *p != '\n') {
+      int g = writeGroup(*p);
+      if (g >= 0) {
+        if (letters < g_wSeqLen && g != g_wSeq[letters]) ok = false;
+        letters++;
+      }
+      p++;
+    }
+    int len = (int)(p - start);
+    if (*p) p++;
+    if (!ok || letters < g_wSeqLen) continue;
+    if (letters == g_wSeqLen) {
+      g_wCand[g_wCandCount] = start;
+      g_wCandLen[g_wCandCount++] = (uint8_t)len;
+    } else if (nLonger < 8) {
+      longer[nLonger] = start;
+      longerLen[nLonger++] = (uint8_t)len;
+    }
+  }
+  for (int i = 0; i < nLonger && g_wCandCount < 8; i++) {
+    g_wCand[g_wCandCount] = longer[i];
+    g_wCandLen[g_wCandCount++] = longerLen[i];
+  }
+}
+
+static String writeCandidate(int i) {
+  String w;
+  for (int k = 0; k < g_wCandLen[i]; k++) w += g_wCand[i][k];
+  return w;
+}
+
+static bool writeSentenceStart() {
+  int n = g_wText.length();
+  if (n == 0) return true;
+  if (g_wText[n - 1] == '\n') return true;
+  return n >= 2 && g_wText[n - 1] == ' ' && (g_wText[n - 2] == '.' || g_wText[n - 2] == '?' || g_wText[n - 2] == '!');
+}
+
+static void writeKeep() { g_prefs.putString("draft", g_wText); }
+
+static void writeAdd(String word, bool keepCase) {
+  if (!word.length() || g_wText.length() > 300) return;
+  if (!keepCase && (writeSentenceStart() || word == "i" || word.startsWith("i'"))) word[0] = toupper(word[0]);
+  g_wText += word + " ";
+  writeKeep();
+}
+
+static void writePunctuate(char mark) {
+  while (g_wText.endsWith(" ")) g_wText.remove(g_wText.length() - 1);
+  if (g_wText.length()) g_wText += String(mark) + " ";
+  writeKeep();
+}
+
+static void writeDeleteWord() {
+  while (g_wText.endsWith(" ") || g_wText.endsWith("\n")) g_wText.remove(g_wText.length() - 1);
+  int cut = max(g_wText.lastIndexOf(' '), g_wText.lastIndexOf('\n'));
+  g_wText = cut < 0 ? String("") : g_wText.substring(0, cut + 1);
+  writeKeep();
+}
+
+static void writeLoadPhrases() {
+  g_wPhrases.clear();
+  String all;
+  File f = g_fsReady ? LittleFS.open("/phrases.list", "r") : File();
+  if (f) {
+    all = f.readString();
+    f.close();
+  }
+  if (!all.length()) all = WRITE_PHRASES;
+  int from = 0;
+  while (from < (int)all.length() && g_wPhrases.size() < 30) {
+    int nl = all.indexOf('\n', from);
+    if (nl < 0) nl = all.length();
+    String line = all.substring(from, nl);
+    line.trim();
+    if (line.length()) g_wPhrases.push_back(line);
+    from = nl + 1;
+  }
+}
+
+static void writeOpen() {
+  g_wMode = W_TYPE;
+  g_wSeqLen = 0;
+  g_wCandCount = 0;
+  g_wSel = g_wTop = 0;
+  if (!g_wText.length()) g_wText = g_prefs.getString("draft", "");
+  if (g_wPhrases.empty()) writeLoadPhrases();
+}
+
+// Splits "Meet at [home|work] at [time]" into its fixed text and its slots.
+static void writeParse(const String& t) {
+  g_wSlots.clear();
+  g_wTail = "";
+  int from = 0;
+  while (true) {
+    int open = t.indexOf('[', from);
+    int close = open < 0 ? -1 : t.indexOf(']', open);
+    if (open < 0 || close < 0) {
+      g_wTail = t.substring(from);
+      break;
+    }
+    WriteSlot slot;
+    slot.before = t.substring(from, open);
+    slot.pick = 0;
+    String inside = t.substring(open + 1, close);
+    if (inside == "mins") {
+      for (int m : {5, 10, 15, 20, 30, 45, 60, 90}) slot.options.push_back(String(m));
+    } else if (inside == "time") {
+      for (int q = 0; q < 96; q++) {
+        int hour = q / 4, hour12 = hour % 12 ? hour % 12 : 12;
+        slot.options.push_back(String(hour12) + ":" + (q % 4 ? String(q % 4 * 15) : String("00")) + (hour < 12 ? " AM" : " PM"));
+      }
+      ClockNow now;
+      slot.pick = clockNow(now) ? ((now.hour * 60 + now.minute) / 15 + 1) % 96 : 48;
+    } else {
+      int at = 0;
+      while (at <= (int)inside.length()) {
+        int bar = inside.indexOf('|', at);
+        if (bar < 0) bar = inside.length();
+        slot.options.push_back(inside.substring(at, bar));
+        at = bar + 1;
+      }
+    }
+    if (slot.options.empty()) slot.options.push_back("");
+    g_wSlots.push_back(slot);
+    from = close + 1;
+  }
+}
+
+static String writeFilled(int mark) {
+  String out;
+  for (int i = 0; i < (int)g_wSlots.size(); i++) {
+    const String& opt = g_wSlots[i].options[g_wSlots[i].pick];
+    out += g_wSlots[i].before + (i == mark ? "[" + opt + "]" : opt);
+  }
+  return out + g_wTail;
+}
+
+static String writePhraseLabel(int i) {
+  String t = g_wPhrases[i], out;
+  for (size_t k = 0; k < t.length(); k++) {
+    if (t[k] != '[') { out += t[k]; continue; }
+    int close = t.indexOf(']', k);
+    if (close < 0) break;
+    String inside = t.substring(k + 1, close);
+    int bar = inside.indexOf('|');
+    out += inside == "mins" ? String("..") : inside == "time" ? String("(time)") : bar < 0 ? inside : inside.substring(0, bar) + "..";
+    k = close;
+  }
+  return out;
+}
+
+static String writeMenuLabel(int i) { return WRITE_MENU[i]; }
+static String writePickLabel(int i) { return i < g_wCandCount ? writeCandidate(i) : String("Spell it instead"); }
+
+static void writeSave() {
+  String text = g_wText;
+  text.trim();
+  if (!text.length()) { g_wNote = "Nothing to save yet."; return; }
+  File f = g_fsReady ? LittleFS.open("/notes.txt", "a") : File();
+  if (!f) { g_wNote = "Could not save. Storage is not ready."; return; }
+  f.print(text);
+  f.print("\n\n");
+  f.close();
+  g_filesChanged = true;
+  g_wText = "";
+  g_prefs.remove("draft");
+  g_wNote = "Saved to My files > notes.txt";
+}
+
+static void writePress(int pin) {
+  if (g_wMode == W_DONE) {
+    g_screen = g_backTo;
+    return;
+  }
+  if (g_wMode == W_TYPE) {
+    if (pin == PIN_CLICK) {
+      g_wSel = g_wTop = 0;
+      g_wMode = g_wSeqLen ? W_PICK : W_MENU;
+      return;
+    }
+    int group = pin == PIN_UP ? 0 : pin == PIN_DOWN ? 1 : pin == PIN_MENU ? 2 : 3;
+    if (g_wSeqLen < (int)sizeof(g_wSeq)) g_wSeq[g_wSeqLen++] = (uint8_t)group;
+    writeFind();
+    return;
+  }
+  if (g_wMode == W_PICK) {
+    int rows = g_wCandCount + 1;
+    if (pin == PIN_UP && g_wSel > 0) g_wSel--;
+    if (pin == PIN_DOWN && g_wSel < rows - 1) g_wSel++;
+    if (pin == PIN_EXIT) g_wMode = W_TYPE;
+    if (pin == PIN_MENU) {                      // take back the last letter
+      if (g_wSeqLen) g_wSeqLen--;
+      writeFind();
+      g_wMode = W_TYPE;
+    }
+    if (pin == PIN_CLICK) {
+      if (g_wSel < g_wCandCount) {
+        writeAdd(writeCandidate(g_wSel), false);
+        g_wMode = W_TYPE;
+      } else {
+        g_wSpell = "";
+        g_wChar = 1;
+        g_wMode = W_SPELL;
+      }
+      g_wSeqLen = 0;
+      g_wCandCount = 0;
+    }
+    return;
+  }
+  if (g_wMode == W_MENU) {
+    if (pin == PIN_UP && g_wSel > 0) g_wSel--;
+    if (pin == PIN_DOWN && g_wSel < WRITE_MENU_COUNT - 1) g_wSel++;
+    if (pin == PIN_EXIT || pin == PIN_MENU) g_wMode = W_TYPE;
+    if (pin == PIN_CLICK) {
+      g_wMode = W_TYPE;
+      switch (g_wSel) {
+        case 0: g_wSel = g_wTop = 0; g_wMode = W_PHRASES; break;
+        case 1: writePunctuate('.'); break;
+        case 2: writePunctuate(','); break;
+        case 3: writePunctuate('?'); break;
+        case 4: writePunctuate('!'); break;
+        case 5: writeDeleteWord(); break;
+        case 6: g_wSpell = ""; g_wChar = 1; g_wMode = W_SPELL; break;
+        case 7:
+          while (g_wText.endsWith(" ")) g_wText.remove(g_wText.length() - 1);
+          g_wText += "\n";
+          writeKeep();
+          break;
+        case 8: writeSave(); g_wMode = W_DONE; break;
+        default:
+          g_wText = "";
+          g_prefs.remove("draft");
+          g_screen = g_backTo;
+          break;
+      }
+    }
+    return;
+  }
+  if (g_wMode == W_SPELL) {
+    int count = (int)sizeof(WRITE_CHARS) - 1;
+    if (pin == PIN_UP) g_wChar = (g_wChar + count - 1) % count;
+    if (pin == PIN_DOWN) g_wChar = (g_wChar + 1) % count;
+    if (pin == PIN_CLICK && g_wSpell.length() < 30) g_wSpell += WRITE_CHARS[g_wChar];
+    if (pin == PIN_MENU && g_wSpell.length()) g_wSpell.remove(g_wSpell.length() - 1);
+    if (pin == PIN_EXIT) {
+      g_wSpell.trim();
+      writeAdd(g_wSpell, true);
+      g_wMode = W_TYPE;
+    }
+    return;
+  }
+  if (g_wMode == W_PHRASES) {
+    int count = (int)g_wPhrases.size();
+    if (pin == PIN_UP && g_wSel > 0) g_wSel--;
+    if (pin == PIN_DOWN && g_wSel < count - 1) g_wSel++;
+    if (pin == PIN_EXIT || pin == PIN_MENU) g_wMode = W_TYPE;
+    if (pin == PIN_CLICK && count > 0) {
+      writeParse(g_wPhrases[g_wSel]);
+      g_wSlotAt = 0;
+      if (g_wSlots.empty()) {
+        writeAdd(g_wTail, true);
+        g_wMode = W_TYPE;
+      } else {
+        g_wMode = W_SLOT;
+      }
+    }
+    return;
+  }
+  if (g_wMode == W_SLOT) {
+    WriteSlot& slot = g_wSlots[g_wSlotAt];
+    int count = (int)slot.options.size();
+    if (pin == PIN_UP) slot.pick = (slot.pick + count - 1) % count;
+    if (pin == PIN_DOWN) slot.pick = (slot.pick + 1) % count;
+    if (pin == PIN_EXIT || pin == PIN_MENU) g_wMode = W_PHRASES;
+    if (pin == PIN_CLICK) {
+      if (++g_wSlotAt >= (int)g_wSlots.size()) {
+        writeAdd(writeFilled(-1), true);
+        g_wMode = W_TYPE;
+      }
+    }
+  }
+}
+
+// The last two screen lines of what has been written, with a cursor.
+static void drawWriteText(int top) {
+  String shown = g_wText;
+  shown.replace('\n', '/');
+  shown += "_";
+  int n = shown.length();
+  String a = n > 40 ? shown.substring(max(0, n - 80), n - 40) : shown;
+  String b = n > 40 ? shown.substring(n - 40) : String("");
+  g_canvas.setFont(nullptr);
+  g_canvas.setTextSize(1);
+  g_canvas.setTextColor(1);
+  g_canvas.setCursor(5, top);
+  g_canvas.print(a);
+  g_canvas.setCursor(5, top + 10);
+  g_canvas.print(b);
+}
+
+static void drawWrite() {
+  String tail = g_wText.length() > 22 ? ".." + g_wText.substring(g_wText.length() - 20) : g_wText;
+  tail.replace('\n', '/');
+  if (g_wMode == W_DONE) {
+    drawHeader("WRITE", "");
+    drawMedium(g_wNote, 58);
+    drawHint("Press any button", 76);
+  } else if (g_wMode == W_TYPE) {
+    drawHeader("WRITE", g_wSeqLen ? String(g_wSeqLen) + (g_wSeqLen == 1 ? " letter" : " letters") : String("press = menu"));
+    drawWriteText(HEADER_H + 4);
+    g_canvas.drawFastHLine(0, HEADER_H + 26, EPD_WIDTH, 1);
+    if (g_wSeqLen) {
+      drawMedium(g_wCandCount ? writeCandidate(0) : String("(no word fits)"), 62);
+      drawHint(g_wCandCount > 1 ? "press = choose from " + String(g_wCandCount) + " words" : String("press = choose or spell it"), 68);
+    } else {
+      drawHint("One press per letter: which group is it in?", 50);
+      drawHint("Then press the wheel to pick the word.", 62);
+    }
+    drawHint(String("UP ") + WRITE_GROUPS[0] + "     DOWN " + WRITE_GROUPS[1], 86);
+    drawHint(String("MENU ") + WRITE_GROUPS[2] + "     EXIT " + WRITE_GROUPS[3], 100);
+  } else if (g_wMode == W_PICK) {
+    drawHeader("PICK A WORD", "MENU = undo letter");
+    keepVisible(g_wSel, g_wTop);
+    drawRows(g_wCandCount + 1, g_wSel, g_wTop, writePickLabel);
+  } else if (g_wMode == W_MENU) {
+    drawHeader(tail.length() ? tail : String("WRITE"), "EXIT = back");
+    keepVisible(g_wSel, g_wTop);
+    drawRows(WRITE_MENU_COUNT, g_wSel, g_wTop, writeMenuLabel);
+  } else if (g_wMode == W_SPELL) {
+    drawHeader("SPELL IT", "EXIT = done");
+    drawMedium(g_wSpell + "_", 40);
+    int count = (int)sizeof(WRITE_CHARS) - 1;
+    g_canvas.setFont(&FreeSansBold9pt7b);
+    g_canvas.setTextColor(1);
+    for (int d = -5; d <= 5; d++) {                 // a strip of characters, the chosen one boxed
+      char c = WRITE_CHARS[(g_wChar + d + count * 2) % count];
+      int x = EPD_WIDTH / 2 + d * 20;
+      if (d == 0) g_canvas.drawRect(x - 10, 56, 20, 24, 1);
+      g_canvas.setCursor(x - 5, 73);
+      g_canvas.print(c == ' ' ? '_' : c);
+    }
+    g_canvas.setFont(nullptr);
+    drawHint("Turn to move, press to add, MENU deletes", 100);
+  } else if (g_wMode == W_PHRASES) {
+    drawHeader("PHRASES", "EXIT = back");
+    keepVisible(g_wSel, g_wTop);
+    drawRows((int)g_wPhrases.size(), g_wSel, g_wTop, writePhraseLabel);
+  } else {
+    drawHeader("PHRASE", String(g_wSlotAt + 1) + " of " + String((int)g_wSlots.size()));
+    drawHint(writeFilled(g_wSlotAt), 40);
+    drawMedium(g_wSlots[g_wSlotAt].options[g_wSlots[g_wSlotAt].pick], 82);
+    drawHint("Turn to change, press for the next part", 100);
+  }
 }
 
 // ---- Waypoints and the knots shortcut -----------------------------------
@@ -4034,6 +4454,10 @@ static void resetTimer() {
 // does not need redrawing.
 static bool onToolPress(int pin) {
   uint32_t at = g_pressAtMs;
+  if (g_screen == SCREEN_WRITE) {
+    writePress(pin);
+    return true;
+  }
   if (g_screen == SCREEN_TOOLS) {
     if (pin == PIN_UP && g_toolsSel > 0) g_toolsSel--;
     if (pin == PIN_DOWN && g_toolsSel < TOOLS_COUNT - 1) g_toolsSel++;
@@ -4045,9 +4469,10 @@ static bool onToolPress(int pin) {
     if (pin == PIN_CLICK) {
       static const Screen TARGETS[TOOLS_COUNT] = {
           SCREEN_TIMER, SCREEN_STOPWATCH, SCREEN_POMO,      SCREEN_TALLY, SCREEN_TIP,
-          SCREEN_CONVERT, SCREEN_MORSE,   SCREEN_WAYPOINTS, SCREEN_GAMES};
+          SCREEN_CONVERT, SCREEN_MORSE,   SCREEN_WAYPOINTS, SCREEN_WRITE, SCREEN_GAMES};
       g_screen = TARGETS[g_toolsSel];
       g_backTo = SCREEN_TOOLS;
+      if (g_screen == SCREEN_WRITE) writeOpen();
       if (g_screen == SCREEN_WAYPOINTS) { g_wpSel = 0; g_wpNote = ""; }
     }
     return true;
@@ -4447,6 +4872,7 @@ static void render() {
     case SCREEN_KNOTS: drawKnots(); break;
     case SCREEN_TODO: drawTodo(false); break;
     case SCREEN_GROUP: drawGroup(); break;
+    case SCREEN_WRITE: drawWrite(); break;
     case SCREEN_MORSE: drawMorse(); break;
     case SCREEN_HANGMAN: drawHangman(); break;
     case SCREEN_MINES: drawMines(); break;
