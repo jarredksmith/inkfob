@@ -105,7 +105,7 @@ struct PendingFetch {
   bool preexisting;  // was already on the phone before the pager connected
 };
 
-static const char* const FIRMWARE_VERSION = "v2.8";
+static const char* const FIRMWARE_VERSION = "v2.9";
 
 // One write to the phone's control point, carried out by the Bluetooth task.
 struct BleRequest {
@@ -213,7 +213,8 @@ enum Screen {
   SCREEN_KNOTS,
   SCREEN_TODO,
   SCREEN_GROUP,
-  SCREEN_WRITE
+  SCREEN_WRITE,
+  SCREEN_RADIO
 };
 static Screen g_screen = SCREEN_HOME;
 
@@ -305,6 +306,7 @@ static bool g_dirtyUrgent = false;   // a button was pressed: redraw straight aw
 static uint8_t g_fastCount = 0;
 static bool g_forceFull = true;
 static bool g_expedition = false;            // Bluetooth off, sleeps fast, wakes on a button only
+static int g_radioUnread = 0;               // radio messages not looked at yet
 static std::vector<String> g_todo;
 static std::vector<bool> g_todoDone;
 static uint8_t g_readTurn = 0;               // 0 wide, 1 tall, 2 tall the other way up
@@ -3169,7 +3171,7 @@ int qrcodegen_getSize(const uint8_t qrcode[]);
 bool qrcodegen_getModule(const uint8_t qrcode[], int x, int y);
 }
 
-static const int TOOLS_COUNT = 10;
+static const int TOOLS_COUNT = 11;
 static const int GAMES_COUNT = 7;
 static int g_toolsSel = 0, g_toolsTop = 0, g_gamesSel = 0;
 
@@ -3267,7 +3269,7 @@ static bool isToolScreen() {
          g_screen == SCREEN_SNAKE || g_screen == SCREEN_2048 || g_screen == SCREEN_TOOLS || g_screen == SCREEN_TIMER || g_screen == SCREEN_STOPWATCH ||
          g_screen == SCREEN_REMOTE || g_screen == SCREEN_CARD || g_screen == SCREEN_ORACLE ||
          g_screen == SCREEN_DICE || g_screen == SCREEN_COIN || g_screen == SCREEN_WAYPOINTS ||
-         g_screen == SCREEN_WAYPOINT || g_screen == SCREEN_KNOTS || g_screen == SCREEN_TODO || g_screen == SCREEN_WRITE;
+         g_screen == SCREEN_WAYPOINT || g_screen == SCREEN_KNOTS || g_screen == SCREEN_TODO || g_screen == SCREEN_WRITE || g_screen == SCREEN_RADIO;
 }
 
 static String clockFace(int seconds) {
@@ -3327,6 +3329,7 @@ static String toolsLabel(int i) {
     case 6: return "Morse code";
     case 7: return g_waypointCount ? "Waypoints (" + String(g_waypointCount) + ")" : String("Waypoints");
     case 8: return "Write a note";
+    case 9: return g_radioUnread ? "Radio messages (" + String(g_radioUnread) + " new)" : String("Radio messages");
     default: return "Games  >";
   }
 }
@@ -3341,6 +3344,306 @@ static bool isGameScreen() {
   return g_screen == SCREEN_SNAKE || g_screen == SCREEN_2048 || g_screen == SCREEN_HANGMAN ||
          g_screen == SCREEN_MINES || g_screen == SCREEN_ORACLE || g_screen == SCREEN_DICE ||
          g_screen == SCREEN_COIN;
+}
+
+// ---- LoRa radio (Reyax RYLR998 on the 4-pin header) ----------------------
+// Wiring: module VDD -> 3V3, GND -> GND, RXD -> IO40, TXD -> IO41.
+// Every pager on the same settings hears every message (a group chat). Each
+// message carries an id and a hop count: a pager that hears a new one shows
+// it, answers with a short "seen" note, and passes it on if it has hops left.
+static const int RADIO_TX_PIN = 40, RADIO_RX_PIN = 41;
+static bool g_radioOn = false, g_radioFound = false;
+static uint16_t g_radioAddress = 0;
+static String g_radioLine, g_radioName, g_radioVersion;
+static uint32_t g_radioActiveMs = 0, g_radioLastTxMs = 0;
+static int g_radioRssi = 0;
+struct RadioOut {
+  String payload;
+  uint32_t at;
+  uint16_t id;
+};
+static std::vector<RadioOut> g_radioQueue;
+struct RadioMessage {
+  String from, text;
+  int rssi;
+  int64_t at;
+};
+static std::vector<RadioMessage> g_radioInbox;      // newest first, at most 8
+static uint16_t g_radioSeen[16];
+static int g_radioSeenAt = 0;
+static uint16_t g_radioSentId = 0;
+static String g_radioSentText, g_radioSeenBy;
+static int g_radioMode = 0, g_radioSel = 0, g_radioTop = 0, g_radioOpen = 0;   // mode: 0 menu, 1 inbox, 2 one message
+static String g_radioNote;
+
+static bool radioKnown(uint16_t id) {
+  for (uint16_t seen : g_radioSeen) if (seen == id) return true;
+  g_radioSeen[g_radioSeenAt++ % 16] = id;
+  return false;
+}
+
+// Sends one command and waits for the module's answer (set-up only).
+static bool radioCommand(const String& command, String* answer = nullptr, uint32_t waitMs = 500) {
+  while (Serial1.available()) Serial1.read();
+  Serial1.print(command + "\r\n");
+  String line;
+  uint32_t start = millis();
+  while (millis() - start < waitMs) {
+    while (Serial1.available()) {
+      char c = (char)Serial1.read();
+      if (c == '\r') continue;
+      if (c != '\n') { line += c; continue; }
+      if (line.startsWith("+ERR")) return false;
+      if (line.startsWith("+")) {
+        if (answer) *answer = line;
+        return true;
+      }
+      line = "";
+    }
+    delay(5);
+  }
+  return false;
+}
+
+static void radioSetOn(bool on) {
+  g_radioOn = on;
+  g_prefs.putBool("radio", on);
+  g_radioNote = "";
+  if (!on) {
+    if (g_radioFound) radioCommand("AT+MODE=1");          // the module sleeps
+    gpio_wakeup_disable((gpio_num_t)RADIO_RX_PIN);
+    g_radioQueue.clear();
+    return;
+  }
+  stayAwake(true);
+  Serial1.begin(115200, SERIAL_8N1, RADIO_RX_PIN, RADIO_TX_PIN);
+  pinMode(RADIO_RX_PIN, INPUT_PULLUP);
+  delay(30);
+  Serial1.print("AT\r\n");                                   // any traffic wakes a sleeping module
+  delay(120);
+  g_radioFound = radioCommand("AT") || radioCommand("AT");
+  if (!g_radioFound) {
+    g_radioNote = "No radio answered. Check the four wires.";
+    return;
+  }
+  uint64_t mac = ESP.getEfuseMac();
+  g_radioAddress = (uint16_t)(((mac >> 32) ^ (mac >> 16) ^ mac) & 0xFFFF);
+  if (g_radioAddress == 0) g_radioAddress = 1;
+  g_radioName = g_cardName;
+  g_radioName.trim();
+  int space = g_radioName.indexOf(' ');
+  if (space > 0) g_radioName = g_radioName.substring(0, space);
+  g_radioName.replace("~", "");
+  if (!g_radioName.length()) g_radioName = "Fob" + String(g_radioAddress % 1000);
+  g_radioName = g_radioName.substring(0, 10);
+  bool ok = radioCommand("AT+MODE=0");
+  ok = radioCommand("AT+BAND=915000000") && ok;
+  ok = radioCommand("AT+NETWORKID=18") && ok;
+  ok = radioCommand("AT+PARAMETER=9,7,1,12") && ok;
+  ok = radioCommand("AT+ADDRESS=" + String(g_radioAddress)) && ok;
+  String version;
+  if (radioCommand("AT+VER?", &version)) g_radioVersion = version.substring(version.indexOf('=') + 1);
+  if (!ok) g_radioNote = "The radio answered but refused a setting.";
+  // Let the first byte from the radio wake the chip from its naps.
+  gpio_wakeup_enable((gpio_num_t)RADIO_RX_PIN, GPIO_INTR_LOW_LEVEL);
+  esp_sleep_enable_gpio_wakeup();
+  g_radioActiveMs = millis();
+}
+
+static void radioQueue(const String& payload, uint32_t afterMs, uint16_t id) {
+  if (g_radioQueue.size() >= 12) return;
+  g_radioQueue.push_back({payload, millis() + afterMs, id});
+}
+
+// Sends a message to everyone in range. It is repeated a few times, because a
+// napping pager only catches the tail of the first one.
+static bool radioSend(const String& text) {
+  if (!g_radioOn || !g_radioFound) return false;
+  String clean = text;
+  clean.trim();
+  clean.replace('\n', ' ');
+  clean.replace("~", "-");
+  clean = clean.substring(0, 180);
+  if (!clean.length()) return false;
+  g_radioSentId = (uint16_t)(esp_random() & 0xFFFF);
+  radioKnown(g_radioSentId);
+  g_radioSentText = clean;
+  g_radioSeenBy = "";
+  String payload = "M~" + String(g_radioSentId, HEX) + "~3~" + g_radioName + "~" + clean;
+  for (int i = 0; i < 3; i++) radioQueue(payload, i * 1800, g_radioSentId);
+  return true;
+}
+
+static void radioHandle(const String& line) {
+  // +RCV=<address>,<length>,<data>,<RSSI>,<SNR>
+  if (!line.startsWith("+RCV=")) return;
+  int c1 = line.indexOf(','), c2 = line.indexOf(',', c1 + 1);
+  if (c1 < 0 || c2 < 0) return;
+  int length = line.substring(c1 + 1, c2).toInt();
+  if (length <= 0 || c2 + 1 + length > (int)line.length()) return;
+  String data = line.substring(c2 + 1, c2 + 1 + length);
+  g_radioRssi = line.substring(c2 + 2 + length).toInt();
+  String part[5];
+  int n = 0, from = 0;
+  while (n < 4) {
+    int tilde = data.indexOf('~', from);
+    if (tilde < 0) break;
+    part[n++] = data.substring(from, tilde);
+    from = tilde + 1;
+  }
+  part[n++] = data.substring(from);
+  uint16_t id = (uint16_t)strtoul(part[1].c_str(), nullptr, 16);
+  if (part[0] == "A" && n >= 3) {                       // someone saw a message
+    if (id == g_radioSentId && g_radioSeenBy.indexOf(part[2]) < 0) {
+      g_radioSeenBy += (g_radioSeenBy.length() ? ", " : "") + part[2];
+      for (size_t i = g_radioQueue.size(); i-- > 0;)    // no need to repeat it again
+        if (g_radioQueue[i].id == id && g_radioQueue[i].payload.startsWith("M~" + part[1] + "~3~")) g_radioQueue.erase(g_radioQueue.begin() + i);
+      if (g_screen == SCREEN_RADIO) markDirty(200);
+    }
+    return;
+  }
+  if (part[0] != "M" || n < 5 || radioKnown(id)) return;
+  RadioMessage m = {part[3].substring(0, 10), part[4], g_radioRssi, clockSeconds()};
+  g_radioInbox.insert(g_radioInbox.begin(), m);
+  if (g_radioInbox.size() > 8) g_radioInbox.pop_back();
+  g_radioUnread++;
+  radioQueue("A~" + part[1] + "~" + g_radioName, 300 + esp_random() % 700, id);
+  int hops = part[2].toInt();
+  if (hops > 0) {                                       // pass it on, twice, for pagers that were napping
+    String onward = "M~" + part[1] + "~" + String(hops - 1) + "~" + part[3] + "~" + part[4];
+    uint32_t wait = 900 + esp_random() % 900;
+    radioQueue(onward, wait, id);
+    radioQueue(onward, wait + 1800, id);
+  }
+  blinkLed(3);
+  g_lastActivityMs = millis();
+  if (g_screen == SCREEN_HOME || g_screen == SCREEN_RADIO) {   // show it straight away
+    g_screen = SCREEN_RADIO;
+    g_radioMode = 2;
+    g_radioOpen = 0;
+    g_radioUnread = 0;
+    markDirty(100);
+  }
+}
+
+static void serviceRadio() {
+  if (!g_radioOn || !g_radioFound) return;
+  while (Serial1.available()) {
+    char c = (char)Serial1.read();
+    g_radioActiveMs = millis();
+    if (c == '\r') continue;
+    if (c == '\n') {
+      radioHandle(g_radioLine);
+      g_radioLine = "";
+    } else if (g_radioLine.length() < 300) {
+      g_radioLine += c;
+    }
+  }
+  uint32_t now = millis();
+  if (now - g_radioLastTxMs < 900) return;               // one transmission at a time
+  for (size_t i = 0; i < g_radioQueue.size(); i++) {
+    if ((int32_t)(now - g_radioQueue[i].at) < 0) continue;
+    const String& payload = g_radioQueue[i].payload;
+    Serial1.print("AT+SEND=0," + String(payload.length()) + "," + payload + "\r\n");
+    g_radioLastTxMs = g_radioActiveMs = now;
+    g_radioQueue.erase(g_radioQueue.begin() + i);
+    break;
+  }
+}
+
+static bool radioBusy() {
+  return g_radioOn && g_radioFound && (!g_radioQueue.empty() || millis() - g_radioActiveMs < 5000);
+}
+
+static String radioLabel(int i) {
+  switch (i) {
+    case 0:
+      if (!g_radioOn) return "Radio: Off";
+      return g_radioFound ? "Radio: On  (I am " + g_radioName + ")" : String("Radio: not found - try again");
+    case 1: return "Write a message";
+    case 2: return "Send a ping";
+    case 3: return g_radioUnread ? "Inbox (" + String(g_radioUnread) + " new)" : "Inbox (" + String((int)g_radioInbox.size()) + ")";
+    default:
+      if (!g_radioSentText.length()) return "Nothing sent yet";
+      return g_radioSeenBy.length() ? "Seen by " + g_radioSeenBy : String("Sent, no one has answered yet");
+  }
+}
+
+static String radioInboxLabel(int i) { return g_radioInbox[i].from + ": " + g_radioInbox[i].text; }
+
+static void drawRadio() {
+  if (g_radioMode == 2 && g_radioOpen < (int)g_radioInbox.size()) {
+    const RadioMessage& m = g_radioInbox[g_radioOpen];
+    String when = agoText(m.at);
+    drawHeader("FROM " + m.from, when.length() ? when : String("EXIT = back"));
+    g_canvas.setFont(nullptr);
+    g_canvas.setTextSize(1);
+    g_canvas.setTextColor(1);
+    for (int row = 0; row < 8 && row * 40 < (int)m.text.length(); row++) {
+      g_canvas.setCursor(5, HEADER_H + 6 + row * 11);
+      g_canvas.print(m.text.substring(row * 40, row * 40 + 40));
+    }
+    drawHint("Signal " + String(m.rssi) + " dBm.  Press = reply", 110);
+    return;
+  }
+  if (g_radioMode == 1) {
+    drawHeader("RADIO INBOX", "EXIT = back");
+    if (g_radioInbox.empty()) {
+      drawHint("Nothing received yet.", 56);
+      return;
+    }
+    keepVisible(g_radioSel, g_radioTop);
+    drawRows((int)g_radioInbox.size(), g_radioSel, g_radioTop, radioInboxLabel);
+    return;
+  }
+  drawHeader("RADIO", g_radioFound && g_radioOn && g_radioRssi ? "last " + String(g_radioRssi) + " dBm" : String("EXIT = back"));
+  drawRows(5, g_radioSel, 0, radioLabel);
+  if (g_radioNote.length()) drawHint(g_radioNote, 96);
+  else if (g_radioOn && g_radioFound) drawHint("On: no deep sleep, so the battery drains faster", 96);
+  if (g_radioFound && g_radioVersion.length()) drawHint("Module " + g_radioVersion.substring(0, 24) + "  #" + String(g_radioAddress), 108);
+}
+
+static void writeOpen();
+
+static void radioPress(int pin) {
+  if (g_radioMode == 2) {
+    if (pin == PIN_CLICK) {                              // reply
+      g_backTo = SCREEN_RADIO;
+      g_radioMode = 0;
+      writeOpen();
+      g_screen = SCREEN_WRITE;
+    } else {
+      g_radioMode = 1;
+    }
+    return;
+  }
+  if (g_radioMode == 1) {
+    int count = (int)g_radioInbox.size();
+    if (pin == PIN_UP && g_radioSel > 0) g_radioSel--;
+    if (pin == PIN_DOWN && g_radioSel < count - 1) g_radioSel++;
+    if (pin == PIN_EXIT || pin == PIN_MENU) { g_radioMode = 0; g_radioSel = 3; }
+    if (pin == PIN_CLICK && count > 0) { g_radioOpen = g_radioSel; g_radioMode = 2; }
+    return;
+  }
+  if (pin == PIN_UP && g_radioSel > 0) g_radioSel--;
+  if (pin == PIN_DOWN && g_radioSel < 4) g_radioSel++;
+  if (pin == PIN_EXIT) g_screen = SCREEN_TOOLS;
+  if (pin == PIN_MENU) g_screen = SCREEN_HOME;
+  if (pin != PIN_CLICK) return;
+  g_radioNote = "";
+  if (g_radioSel == 0) {
+    radioSetOn(!(g_radioOn && g_radioFound));
+  } else if (g_radioSel == 1) {
+    g_backTo = SCREEN_RADIO;
+    writeOpen();
+    g_screen = SCREEN_WRITE;
+  } else if (g_radioSel == 2) {
+    g_radioNote = radioSend("Ping") ? "Ping sent." : "Turn the radio on first.";
+  } else if (g_radioSel == 3) {
+    g_radioMode = 1;
+    g_radioSel = g_radioTop = 0;
+    g_radioUnread = 0;
+  }
 }
 
 // ---- Writing: four-group typing and a phrase builder ---------------------
@@ -3367,10 +3670,10 @@ static String g_wTail;
 static int g_wSlotAt = 0;
 static const char WRITE_CHARS[] = " abcdefghijklmnopqrstuvwxyz0123456789'-@:/";
 static const char* const WRITE_GROUPS[4] = {"abcdef", "ghijklmn", "opqrs", "tuvwxyz"};
-static const int WRITE_MENU_COUNT = 10;
+static const int WRITE_MENU_COUNT = 11;
 static const char* const WRITE_MENU[WRITE_MENU_COUNT] = {
     "Phrases", ".  full stop", ",  comma", "?  question mark", "!  exclamation mark",
-    "Delete last word", "Spell a word or number", "New line", "Save to My files", "Quit without saving"};
+    "Delete last word", "Spell a word or number", "New line", "Save to My files", "Send by radio", "Quit without saving"};
 static const char WRITE_PHRASES[] =
     "On my way\n"
     "Running [mins] min late\n"
@@ -3485,6 +3788,7 @@ static void writeLoadPhrases() {
 }
 
 static void writeOpen() {
+  g_wNote = "";
   g_wMode = W_TYPE;
   g_wSeqLen = 0;
   g_wCandCount = 0;
@@ -3634,6 +3938,16 @@ static void writePress(int pin) {
           writeKeep();
           break;
         case 8: writeSave(); g_wMode = W_DONE; break;
+        case 9:
+          if (radioSend(g_wText)) {
+            g_wText = "";
+            g_prefs.remove("draft");
+            g_wNote = "Sent by radio";
+          } else {
+            g_wNote = g_wText.length() ? "Radio is off: Tools > Radio" : "Nothing to send yet.";
+          }
+          g_wMode = W_DONE;
+          break;
         default:
           g_wText = "";
           g_prefs.remove("draft");
@@ -4458,6 +4772,10 @@ static bool onToolPress(int pin) {
     writePress(pin);
     return true;
   }
+  if (g_screen == SCREEN_RADIO) {
+    radioPress(pin);
+    return true;
+  }
   if (g_screen == SCREEN_TOOLS) {
     if (pin == PIN_UP && g_toolsSel > 0) g_toolsSel--;
     if (pin == PIN_DOWN && g_toolsSel < TOOLS_COUNT - 1) g_toolsSel++;
@@ -4469,10 +4787,11 @@ static bool onToolPress(int pin) {
     if (pin == PIN_CLICK) {
       static const Screen TARGETS[TOOLS_COUNT] = {
           SCREEN_TIMER, SCREEN_STOPWATCH, SCREEN_POMO,      SCREEN_TALLY, SCREEN_TIP,
-          SCREEN_CONVERT, SCREEN_MORSE,   SCREEN_WAYPOINTS, SCREEN_WRITE, SCREEN_GAMES};
+          SCREEN_CONVERT, SCREEN_MORSE,   SCREEN_WAYPOINTS, SCREEN_WRITE, SCREEN_RADIO, SCREEN_GAMES};
       g_screen = TARGETS[g_toolsSel];
       g_backTo = SCREEN_TOOLS;
       if (g_screen == SCREEN_WRITE) writeOpen();
+      if (g_screen == SCREEN_RADIO) { g_radioMode = 0; g_radioSel = 0; }
       if (g_screen == SCREEN_WAYPOINTS) { g_wpSel = 0; g_wpNote = ""; }
     }
     return true;
@@ -4873,6 +5192,7 @@ static void render() {
     case SCREEN_TODO: drawTodo(false); break;
     case SCREEN_GROUP: drawGroup(); break;
     case SCREEN_WRITE: drawWrite(); break;
+    case SCREEN_RADIO: drawRadio(); break;
     case SCREEN_MORSE: drawMorse(); break;
     case SCREEN_HANGMAN: drawHangman(); break;
     case SCREEN_MINES: drawMines(); break;
@@ -5538,6 +5858,10 @@ static void drawSleepFace() {
 // drawFace = false leaves the screen exactly as it is.
 static void enterSleep(bool drawFace) {
   Serial.println("[sleep] going to sleep");
+  if (g_radioOn && g_radioFound) {                 // put the radio module to sleep too
+    Serial1.print("AT+MODE=1\r\n");
+    delay(60);
+  }
   if (drawFace) {
     if (!g_displayStarted) startDisplay(false);
     bool reading = (g_screen == SCREEN_READER);
@@ -5628,6 +5952,7 @@ static void servicePopup() {
 static void serviceIdle() {
   int minutes = g_expedition ? 1 : SLEEP_MINUTES[g_sleepChoice];
   if (minutes == 0) return;
+  if (g_radioOn && g_radioFound) return;           // deep sleep would miss radio messages
   if (millis() - g_lastActivityMs < (uint32_t)minutes * 60000UL) return;
   if (g_dirty || g_fetching || !g_pending.empty()) return;
   if (g_timerRunning || g_timerBlinking) return;  // a sleep would lose the countdown
@@ -5769,6 +6094,7 @@ void setup() {
 
   setCpuFrequencyMhz(80);
   startPowerSaving(menuHeldAtBoot);
+  if (g_prefs.getBool("radio", false)) radioSetOn(true);
   xTaskCreatePinnedToCore(inputTask, "input", 3072, nullptr, 3, nullptr, 1);
   xTaskCreatePinnedToCore(bluetoothTask, "pager-ble", 8192, nullptr, 2, nullptr, 1);
   g_lastActivityMs = millis();
@@ -5809,7 +6135,7 @@ static void servicePower() {
     g_bootCounted = false;
     g_prefs.putUChar("badBoots", 0);
   }
-  bool busy = g_xferKind != 0;
+  bool busy = g_xferKind != 0 || radioBusy();
   stayAwake(busy);
   if (!g_connected) return;
   NimBLEServer* server = NimBLEDevice::getServer();
@@ -5842,6 +6168,7 @@ void loop() {
   serviceBluetooth();
   serviceInfo();
   serviceAppLink();
+  serviceRadio();
   if (g_quiet) {
     serviceQuietCheck();
     servicePower();
