@@ -105,7 +105,7 @@ struct PendingFetch {
   bool preexisting;  // was already on the phone before the pager connected
 };
 
-static const char* const FIRMWARE_VERSION = "v2.9";
+static const char* const FIRMWARE_VERSION = "v2.10";
 
 // One write to the phone's control point, carried out by the Bluetooth task.
 struct BleRequest {
@@ -3383,14 +3383,17 @@ static bool radioKnown(uint16_t id) {
 }
 
 // Sends one command and waits for the module's answer (set-up only).
+static String g_radioHeard;      // what came back from the last command, for fault-finding
 static bool radioCommand(const String& command, String* answer = nullptr, uint32_t waitMs = 500) {
   while (Serial1.available()) Serial1.read();
   Serial1.print(command + "\r\n");
   String line;
+  g_radioHeard = "";
   uint32_t start = millis();
   while (millis() - start < waitMs) {
     while (Serial1.available()) {
       char c = (char)Serial1.read();
+      if (g_radioHeard.length() < 16) g_radioHeard += (c >= 32 && c < 127) ? c : '.';
       if (c == '\r') continue;
       if (c != '\n') { line += c; continue; }
       if (line.startsWith("+ERR")) return false;
@@ -3417,13 +3420,15 @@ static void radioSetOn(bool on) {
   }
   stayAwake(true);
   Serial1.begin(115200, SERIAL_8N1, RADIO_RX_PIN, RADIO_TX_PIN);
-  pinMode(RADIO_RX_PIN, INPUT_PULLUP);
+  // Not pinMode(): on this core that would take the pin away from the serial port.
+  gpio_pullup_en((gpio_num_t)RADIO_RX_PIN);
   delay(30);
   Serial1.print("AT\r\n");                                   // any traffic wakes a sleeping module
   delay(120);
   g_radioFound = radioCommand("AT") || radioCommand("AT");
   if (!g_radioFound) {
-    g_radioNote = "No radio answered. Check the four wires.";
+    g_radioNote = g_radioHeard.length() ? "Radio sent \"" + g_radioHeard + "\", not OK"
+                                        : String("No reply at all. Check power and wires.");
     return;
   }
   uint64_t mac = ESP.getEfuseMac();
