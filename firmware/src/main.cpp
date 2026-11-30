@@ -105,7 +105,7 @@ struct PendingFetch {
   bool preexisting;  // was already on the phone before the pager connected
 };
 
-static const char* const FIRMWARE_VERSION = "v2.10";
+static const char* const FIRMWARE_VERSION = "v2.11";
 
 // One write to the phone's control point, carried out by the Bluetooth task.
 struct BleRequest {
@@ -3419,13 +3419,26 @@ static void radioSetOn(bool on) {
     return;
   }
   stayAwake(true);
-  Serial1.begin(115200, SERIAL_8N1, RADIO_RX_PIN, RADIO_TX_PIN);
-  // Not pinMode(): on this core that would take the pin away from the serial port.
-  gpio_pullup_en((gpio_num_t)RADIO_RX_PIN);
-  delay(30);
-  Serial1.print("AT\r\n");                                   // any traffic wakes a sleeping module
-  delay(120);
-  g_radioFound = radioCommand("AT") || radioCommand("AT");
+  static bool serialUp = false;
+  if (!serialUp) {                                          // open the serial port once only
+    Serial1.begin(115200, SERIAL_8N1, RADIO_RX_PIN, RADIO_TX_PIN);
+    // Not pinMode(): on this core that would take the pin away from the serial port.
+    gpio_pullup_en((gpio_num_t)RADIO_RX_PIN);
+    serialUp = true;
+    delay(30);
+  }
+  // A sleeping module wakes on any traffic and answers "+MODE=0"; it can take a
+  // moment and lose the first command, so keep asking for a few seconds.
+  g_radioFound = false;
+  for (int attempt = 0; attempt < 6 && !g_radioFound; attempt++) {
+    Serial1.print("\r\n");
+    delay(60 + attempt * 60);
+    g_radioFound = radioCommand(attempt % 2 ? "AT+MODE=0" : "AT", nullptr, 400 + attempt * 100);
+  }
+  if (!g_radioFound) {                                      // last resort: restart the module
+    String ready;
+    g_radioFound = radioCommand("AT+RESET", &ready, 1500) && (delay(400), radioCommand("AT"));
+  }
   if (!g_radioFound) {
     g_radioNote = g_radioHeard.length() ? "Radio sent \"" + g_radioHeard + "\", not OK"
                                         : String("No reply at all. Check power and wires.");
