@@ -105,7 +105,7 @@ struct PendingFetch {
   bool preexisting;  // was already on the phone before the pager connected
 };
 
-static const char* const FIRMWARE_VERSION = "v2.11";
+static const char* const FIRMWARE_VERSION = "v2.12";
 
 // One write to the phone's control point, carried out by the Bluetooth task.
 struct BleRequest {
@@ -3375,6 +3375,9 @@ static uint16_t g_radioSentId = 0;
 static String g_radioSentText, g_radioSeenBy;
 static int g_radioMode = 0, g_radioSel = 0, g_radioTop = 0, g_radioOpen = 0;   // mode: 0 menu, 1 inbox, 2 one message
 static String g_radioNote;
+// Counters shown on the Radio screen, to see where a message gets stuck.
+static int g_radioTxCount = 0, g_radioOkCount = 0, g_radioRxCount = 0, g_radioJunkCount = 0;
+static String g_radioLastErr;
 
 static bool radioKnown(uint16_t id) {
   for (uint16_t seen : g_radioSeen) if (seen == id) return true;
@@ -3414,7 +3417,6 @@ static void radioSetOn(bool on) {
   g_radioNote = "";
   if (!on) {
     if (g_radioFound) radioCommand("AT+MODE=1");          // the module sleeps
-    gpio_wakeup_disable((gpio_num_t)RADIO_RX_PIN);
     g_radioQueue.clear();
     return;
   }
@@ -3462,9 +3464,6 @@ static void radioSetOn(bool on) {
   String version;
   if (radioCommand("AT+VER?", &version)) g_radioVersion = version.substring(version.indexOf('=') + 1);
   if (!ok) g_radioNote = "The radio answered but refused a setting.";
-  // Let the first byte from the radio wake the chip from its naps.
-  gpio_wakeup_enable((gpio_num_t)RADIO_RX_PIN, GPIO_INTR_LOW_LEVEL);
-  esp_sleep_enable_gpio_wakeup();
   g_radioActiveMs = millis();
 }
 
@@ -3494,7 +3493,14 @@ static bool radioSend(const String& text) {
 
 static void radioHandle(const String& line) {
   // +RCV=<address>,<length>,<data>,<RSSI>,<SNR>
-  if (!line.startsWith("+RCV=")) return;
+  if (line == "+OK") { g_radioOkCount++; return; }
+  if (line.startsWith("+ERR")) { g_radioLastErr = line.substring(1, 9); return; }
+  if (!line.startsWith("+RCV=")) {
+    if (line.length()) g_radioJunkCount++;
+    return;
+  }
+  g_radioRxCount++;
+  if (g_screen == SCREEN_RADIO && g_radioMode == 0) markDirty(400);
   int c1 = line.indexOf(','), c2 = line.indexOf(',', c1 + 1);
   if (c1 < 0 || c2 < 0) return;
   int length = line.substring(c1 + 1, c2).toInt();
@@ -3563,15 +3569,18 @@ static void serviceRadio() {
     if ((int32_t)(now - g_radioQueue[i].at) < 0) continue;
     const String& payload = g_radioQueue[i].payload;
     Serial1.print("AT+SEND=0," + String(payload.length()) + "," + payload + "\r\n");
+    g_radioTxCount++;
     g_radioLastTxMs = g_radioActiveMs = now;
+    if (g_screen == SCREEN_RADIO && g_radioMode == 0) markDirty(1200);
     g_radioQueue.erase(g_radioQueue.begin() + i);
     break;
   }
 }
 
-static bool radioBusy() {
-  return g_radioOn && g_radioFound && (!g_radioQueue.empty() || millis() - g_radioActiveMs < 5000);
-}
+// While the radio is on the chip stays fully awake. Napping between jobs lost
+// incoming messages: the serial port cannot listen while the chip naps, and
+// waking on the first byte did not work on the real hardware.
+static bool radioBusy() { return g_radioOn && g_radioFound; }
 
 static String radioLabel(int i) {
   switch (i) {
@@ -3617,7 +3626,9 @@ static void drawRadio() {
   drawHeader("RADIO", g_radioFound && g_radioOn && g_radioRssi ? "last " + String(g_radioRssi) + " dBm" : String("EXIT = back"));
   drawRows(5, g_radioSel, 0, radioLabel);
   if (g_radioNote.length()) drawHint(g_radioNote, 96);
-  else if (g_radioOn && g_radioFound) drawHint("On: no deep sleep, so the battery drains faster", 96);
+  else if (g_radioOn && g_radioFound)
+    drawHint("sent " + String(g_radioTxCount) + " ok " + String(g_radioOkCount) + (g_radioLastErr.length() ? " " + g_radioLastErr : String("")) +
+             "  heard " + String(g_radioRxCount) + " junk " + String(g_radioJunkCount), 96);
   if (g_radioFound && g_radioVersion.length()) drawHint("Module " + g_radioVersion.substring(0, 24) + "  #" + String(g_radioAddress), 108);
 }
 
