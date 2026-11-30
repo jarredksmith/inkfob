@@ -105,7 +105,7 @@ struct PendingFetch {
   bool preexisting;  // was already on the phone before the pager connected
 };
 
-static const char* const FIRMWARE_VERSION = "v2.12";
+static const char* const FIRMWARE_VERSION = "v2.13";
 
 // One write to the phone's control point, carried out by the Bluetooth task.
 struct BleRequest {
@@ -307,6 +307,8 @@ static uint8_t g_fastCount = 0;
 static bool g_forceFull = true;
 static bool g_expedition = false;            // Bluetooth off, sleeps fast, wakes on a button only
 static int g_radioUnread = 0;               // radio messages not looked at yet
+static int g_radioMode = 0, g_radioSel = 0, g_radioTop = 0, g_radioOpen = 0;   // radio screen: 0 menu, 1 inbox, 2 one message
+static String g_radioNote;
 static std::vector<String> g_todo;
 static std::vector<bool> g_todoDone;
 static uint8_t g_readTurn = 0;               // 0 wide, 1 tall, 2 tall the other way up
@@ -2167,24 +2169,25 @@ static void drawRows(int count, int sel, int top, String (*label)(int)) {
   g_canvas.setTextColor(1);
 }
 
-static const int MAIN_MENU_COUNT = 8;
+static const int MAIN_MENU_COUNT = 9;
 
 static String mainMenuLabel(int i) {
   switch (i) {
-    case 0: {
+    case 0: return g_radioUnread ? "Radio (" + String(g_radioUnread) + " new)" : String("Radio");
+    case 1: {
       int unread = unreadCount();
       return unread ? "Notifications (" + String(unread) + " new)" : String("Notifications");
     }
-    case 1: return "Today";
-    case 2: {
+    case 2: return "Today";
+    case 3: {
       int left = 0;
       for (size_t k = 0; k < g_todo.size(); k++) left += g_todoDone[k] ? 0 : 1;
       return left ? "To-do list (" + String(left) + " left)" : String("To-do list");
     }
-    case 3: return "Reading  >";
-    case 4: return "Phone  >";
-    case 5: return "Tools  >";
-    case 6: return "Sleep now";
+    case 4: return "Reading  >";
+    case 5: return "Phone  >";
+    case 6: return "Tools  >";
+    case 7: return "Sleep now";
     default: return "Settings";
   }
 }
@@ -3171,7 +3174,7 @@ int qrcodegen_getSize(const uint8_t qrcode[]);
 bool qrcodegen_getModule(const uint8_t qrcode[], int x, int y);
 }
 
-static const int TOOLS_COUNT = 11;
+static const int TOOLS_COUNT = 10;
 static const int GAMES_COUNT = 7;
 static int g_toolsSel = 0, g_toolsTop = 0, g_gamesSel = 0;
 
@@ -3329,7 +3332,6 @@ static String toolsLabel(int i) {
     case 6: return "Morse code";
     case 7: return g_waypointCount ? "Waypoints (" + String(g_waypointCount) + ")" : String("Waypoints");
     case 8: return "Write a note";
-    case 9: return g_radioUnread ? "Radio messages (" + String(g_radioUnread) + " new)" : String("Radio messages");
     default: return "Games  >";
   }
 }
@@ -3373,8 +3375,6 @@ static uint16_t g_radioSeen[16];
 static int g_radioSeenAt = 0;
 static uint16_t g_radioSentId = 0;
 static String g_radioSentText, g_radioSeenBy;
-static int g_radioMode = 0, g_radioSel = 0, g_radioTop = 0, g_radioOpen = 0;   // mode: 0 menu, 1 inbox, 2 one message
-static String g_radioNote;
 // Counters shown on the Radio screen, to see where a message gets stuck.
 static int g_radioTxCount = 0, g_radioOkCount = 0, g_radioRxCount = 0, g_radioJunkCount = 0;
 static String g_radioLastErr;
@@ -3584,12 +3584,12 @@ static bool radioBusy() { return g_radioOn && g_radioFound; }
 
 static String radioLabel(int i) {
   switch (i) {
-    case 0:
+    case 0: return "Send a ping";
+    case 1: return "Write a message";
+    case 2: return g_radioUnread ? "Inbox (" + String(g_radioUnread) + " new)" : "Inbox (" + String((int)g_radioInbox.size()) + ")";
+    case 3:
       if (!g_radioOn) return "Radio: Off";
       return g_radioFound ? "Radio: On  (I am " + g_radioName + ")" : String("Radio: not found - try again");
-    case 1: return "Write a message";
-    case 2: return "Send a ping";
-    case 3: return g_radioUnread ? "Inbox (" + String(g_radioUnread) + " new)" : "Inbox (" + String((int)g_radioInbox.size()) + ")";
     default:
       if (!g_radioSentText.length()) return "Nothing sent yet";
       return g_radioSeenBy.length() ? "Seen by " + g_radioSeenBy : String("Sent, no one has answered yet");
@@ -3633,6 +3633,7 @@ static void drawRadio() {
 }
 
 static void writeOpen();
+static void openMainMenu();
 
 static void radioPress(int pin) {
   if (g_radioMode == 2) {
@@ -3650,28 +3651,31 @@ static void radioPress(int pin) {
     int count = (int)g_radioInbox.size();
     if (pin == PIN_UP && g_radioSel > 0) g_radioSel--;
     if (pin == PIN_DOWN && g_radioSel < count - 1) g_radioSel++;
-    if (pin == PIN_EXIT || pin == PIN_MENU) { g_radioMode = 0; g_radioSel = 3; }
+    if (pin == PIN_EXIT || pin == PIN_MENU) { g_radioMode = 0; g_radioSel = 2; }
     if (pin == PIN_CLICK && count > 0) { g_radioOpen = g_radioSel; g_radioMode = 2; }
     return;
   }
   if (pin == PIN_UP && g_radioSel > 0) g_radioSel--;
   if (pin == PIN_DOWN && g_radioSel < 4) g_radioSel++;
-  if (pin == PIN_EXIT) g_screen = SCREEN_TOOLS;
+  if (pin == PIN_EXIT) {
+    openMainMenu();
+    g_menuSel = 0;
+  }
   if (pin == PIN_MENU) g_screen = SCREEN_HOME;
   if (pin != PIN_CLICK) return;
   g_radioNote = "";
   if (g_radioSel == 0) {
-    radioSetOn(!(g_radioOn && g_radioFound));
+    g_radioNote = radioSend("Ping") ? "Ping sent." : "Turn the radio on first (4th row).";
   } else if (g_radioSel == 1) {
     g_backTo = SCREEN_RADIO;
     writeOpen();
     g_screen = SCREEN_WRITE;
   } else if (g_radioSel == 2) {
-    g_radioNote = radioSend("Ping") ? "Ping sent." : "Turn the radio on first.";
-  } else if (g_radioSel == 3) {
     g_radioMode = 1;
     g_radioSel = g_radioTop = 0;
     g_radioUnread = 0;
+  } else if (g_radioSel == 3) {
+    radioSetOn(!(g_radioOn && g_radioFound));
   }
 }
 
@@ -3699,10 +3703,11 @@ static String g_wTail;
 static int g_wSlotAt = 0;
 static const char WRITE_CHARS[] = " abcdefghijklmnopqrstuvwxyz0123456789'-@:/";
 static const char* const WRITE_GROUPS[4] = {"abcdef", "ghijklmn", "opqrs", "tuvwxyz"};
-static const int WRITE_MENU_COUNT = 11;
+static const int WRITE_MENU_COUNT = 12;
 static const char* const WRITE_MENU[WRITE_MENU_COUNT] = {
-    "Phrases", ".  full stop", ",  comma", "?  question mark", "!  exclamation mark",
-    "Delete last word", "Spell a word or number", "New line", "Save to My files", "Send by radio", "Quit without saving"};
+    "Type words", "Phrases", "Send by radio", ".  full stop", ",  comma", "?  question mark",
+    "!  exclamation mark", "Delete last word", "Spell a word or number", "New line",
+    "Save to My files", "Clear the draft"};
 static const char WRITE_PHRASES[] =
     "On my way\n"
     "Running [mins] min late\n"
@@ -3818,7 +3823,7 @@ static void writeLoadPhrases() {
 
 static void writeOpen() {
   g_wNote = "";
-  g_wMode = W_TYPE;
+  g_wMode = W_MENU;                 // opens on the menu, so EXIT backs straight out
   g_wSeqLen = 0;
   g_wCandCount = 0;
   g_wSel = g_wTop = 0;
@@ -3916,6 +3921,7 @@ static void writePress(int pin) {
     if (pin == PIN_CLICK) {
       g_wSel = g_wTop = 0;
       g_wMode = g_wSeqLen ? W_PICK : W_MENU;
+      if (g_wMode == W_MENU && g_wText.length()) g_wSel = 2;
       return;
     }
     int group = pin == PIN_UP ? 0 : pin == PIN_DOWN ? 1 : pin == PIN_MENU ? 2 : 3;
@@ -3950,37 +3956,43 @@ static void writePress(int pin) {
   if (g_wMode == W_MENU) {
     if (pin == PIN_UP && g_wSel > 0) g_wSel--;
     if (pin == PIN_DOWN && g_wSel < WRITE_MENU_COUNT - 1) g_wSel++;
-    if (pin == PIN_EXIT || pin == PIN_MENU) g_wMode = W_TYPE;
+    if (pin == PIN_EXIT || pin == PIN_MENU) {       // leave; the draft is kept for next time
+      g_screen = pin == PIN_MENU ? SCREEN_HOME : g_backTo;
+      return;
+    }
     if (pin == PIN_CLICK) {
-      g_wMode = W_TYPE;
-      switch (g_wSel) {
-        case 0: g_wSel = g_wTop = 0; g_wMode = W_PHRASES; break;
-        case 1: writePunctuate('.'); break;
-        case 2: writePunctuate(','); break;
-        case 3: writePunctuate('?'); break;
-        case 4: writePunctuate('!'); break;
-        case 5: writeDeleteWord(); break;
-        case 6: g_wSpell = ""; g_wChar = 1; g_wMode = W_SPELL; break;
-        case 7:
-          while (g_wText.endsWith(" ")) g_wText.remove(g_wText.length() - 1);
-          g_wText += "\n";
-          writeKeep();
-          break;
-        case 8: writeSave(); g_wMode = W_DONE; break;
-        case 9:
+      int chosen = g_wSel;
+      g_wSel = g_wText.length() ? 2 : 0;            // next time the cursor waits on Send
+      g_wTop = 0;
+      switch (chosen) {
+        case 0: g_wMode = W_TYPE; break;
+        case 1: g_wSel = g_wTop = 0; g_wMode = W_PHRASES; break;
+        case 2:
           if (radioSend(g_wText)) {
             g_wText = "";
             g_prefs.remove("draft");
             g_wNote = "Sent by radio";
           } else {
-            g_wNote = g_wText.length() ? "Radio is off: Tools > Radio" : "Nothing to send yet.";
+            g_wNote = g_wText.length() ? "The radio is off: Menu > Radio" : "Nothing to send yet.";
           }
           g_wMode = W_DONE;
           break;
+        case 3: writePunctuate('.'); break;
+        case 4: writePunctuate(','); break;
+        case 5: writePunctuate('?'); break;
+        case 6: writePunctuate('!'); break;
+        case 7: writeDeleteWord(); g_wSel = 7; break;
+        case 8: g_wSpell = ""; g_wChar = 1; g_wMode = W_SPELL; break;
+        case 9:
+          while (g_wText.endsWith(" ")) g_wText.remove(g_wText.length() - 1);
+          g_wText += "\n";
+          writeKeep();
+          break;
+        case 10: writeSave(); g_wMode = W_DONE; break;
         default:
           g_wText = "";
           g_prefs.remove("draft");
-          g_screen = g_backTo;
+          g_wSel = 0;
           break;
       }
     }
@@ -4003,13 +4015,15 @@ static void writePress(int pin) {
     int count = (int)g_wPhrases.size();
     if (pin == PIN_UP && g_wSel > 0) g_wSel--;
     if (pin == PIN_DOWN && g_wSel < count - 1) g_wSel++;
-    if (pin == PIN_EXIT || pin == PIN_MENU) g_wMode = W_TYPE;
+    if (pin == PIN_EXIT || pin == PIN_MENU) { g_wMode = W_MENU; g_wSel = 1; g_wTop = 0; }
     if (pin == PIN_CLICK && count > 0) {
       writeParse(g_wPhrases[g_wSel]);
       g_wSlotAt = 0;
       if (g_wSlots.empty()) {
         writeAdd(g_wTail, true);
-        g_wMode = W_TYPE;
+        g_wMode = W_MENU;
+        g_wSel = 2;
+        g_wTop = 0;
       } else {
         g_wMode = W_SLOT;
       }
@@ -4025,7 +4039,9 @@ static void writePress(int pin) {
     if (pin == PIN_CLICK) {
       if (++g_wSlotAt >= (int)g_wSlots.size()) {
         writeAdd(writeFilled(-1), true);
-        g_wMode = W_TYPE;
+        g_wMode = W_MENU;
+        g_wSel = 2;
+        g_wTop = 0;
       }
     }
   }
@@ -4056,7 +4072,7 @@ static void drawWrite() {
     drawMedium(g_wNote, 58);
     drawHint("Press any button", 76);
   } else if (g_wMode == W_TYPE) {
-    drawHeader("WRITE", g_wSeqLen ? String(g_wSeqLen) + (g_wSeqLen == 1 ? " letter" : " letters") : String("press = menu"));
+    drawHeader("WRITE", g_wSeqLen ? String(g_wSeqLen) + (g_wSeqLen == 1 ? " letter" : " letters") : String("press = menu, send"));
     drawWriteText(HEADER_H + 4);
     g_canvas.drawFastHLine(0, HEADER_H + 26, EPD_WIDTH, 1);
     if (g_wSeqLen) {
@@ -4073,7 +4089,7 @@ static void drawWrite() {
     keepVisible(g_wSel, g_wTop);
     drawRows(g_wCandCount + 1, g_wSel, g_wTop, writePickLabel);
   } else if (g_wMode == W_MENU) {
-    drawHeader(tail.length() ? tail : String("WRITE"), "EXIT = back");
+    drawHeader(tail.length() ? tail : String("WRITE"), "EXIT = leave");
     keepVisible(g_wSel, g_wTop);
     drawRows(WRITE_MENU_COUNT, g_wSel, g_wTop, writeMenuLabel);
   } else if (g_wMode == W_SPELL) {
@@ -4810,17 +4826,16 @@ static bool onToolPress(int pin) {
     if (pin == PIN_DOWN && g_toolsSel < TOOLS_COUNT - 1) g_toolsSel++;
     if (pin == PIN_EXIT) {
       openMainMenu();
-      g_menuSel = 5;
+      g_menuSel = 6;
     }
     if (pin == PIN_MENU) g_screen = SCREEN_HOME;
     if (pin == PIN_CLICK) {
       static const Screen TARGETS[TOOLS_COUNT] = {
           SCREEN_TIMER, SCREEN_STOPWATCH, SCREEN_POMO,      SCREEN_TALLY, SCREEN_TIP,
-          SCREEN_CONVERT, SCREEN_MORSE,   SCREEN_WAYPOINTS, SCREEN_WRITE, SCREEN_RADIO, SCREEN_GAMES};
+          SCREEN_CONVERT, SCREEN_MORSE,   SCREEN_WAYPOINTS, SCREEN_WRITE, SCREEN_GAMES};
       g_screen = TARGETS[g_toolsSel];
       g_backTo = SCREEN_TOOLS;
       if (g_screen == SCREEN_WRITE) writeOpen();
-      if (g_screen == SCREEN_RADIO) { g_radioMode = 0; g_radioSel = 0; }
       if (g_screen == SCREEN_WAYPOINTS) { g_wpSel = 0; g_wpNote = ""; }
     }
     return true;
@@ -5593,7 +5608,7 @@ static void onPress(int pin) {
   if (g_screen == SCREEN_TODAY) {
     if (pin == PIN_MENU) {
       openMainMenu();
-      g_menuSel = 1;
+      g_menuSel = 2;
     } else {
       g_screen = SCREEN_HOME;
     }
@@ -5615,22 +5630,28 @@ static void onPress(int pin) {
     if (pin == PIN_DOWN && g_menuSel < MAIN_MENU_COUNT - 1) g_menuSel++;
     if (pin == PIN_EXIT || pin == PIN_MENU) g_screen = SCREEN_HOME;
     if (pin == PIN_CLICK) {
-      if (g_menuSel == 0) g_screen = SCREEN_LIST;
-      if (g_menuSel == 1) g_screen = SCREEN_TODAY;
-      if (g_menuSel == 2) {
+      if (g_menuSel == 0) {
+        g_radioMode = 0;
+        g_radioSel = 0;
+        g_radioNote = "";
+        g_screen = SCREEN_RADIO;
+      }
+      if (g_menuSel == 1) g_screen = SCREEN_LIST;
+      if (g_menuSel == 2) g_screen = SCREEN_TODAY;
+      if (g_menuSel == 3) {
         g_screen = SCREEN_TODO;
         g_backTo = SCREEN_MENU;
       }
-      if (g_menuSel == 3 || g_menuSel == 4) {
-        g_group = g_menuSel - 3;
+      if (g_menuSel == 4 || g_menuSel == 5) {
+        g_group = g_menuSel - 4;
         g_screen = SCREEN_GROUP;
       }
-      if (g_menuSel == 5) g_screen = SCREEN_TOOLS;
-      if (g_menuSel == 6) {
+      if (g_menuSel == 6) g_screen = SCREEN_TOOLS;
+      if (g_menuSel == 7) {
         g_screen = SCREEN_HOME;
         enterSleep(true);  // does not return
       }
-      if (g_menuSel == 7) {
+      if (g_menuSel == 8) {
         g_screen = SCREEN_SETTINGS;
         g_settingsSel = 0;
       }
@@ -5642,7 +5663,7 @@ static void onPress(int pin) {
     if (pin == PIN_MENU) g_screen = SCREEN_HOME;
     if (pin == PIN_EXIT) {
       openMainMenu();
-      g_menuSel = 3 + g_group;
+      g_menuSel = 4 + g_group;
     }
     if (pin == PIN_CLICK) {
       g_backTo = SCREEN_GROUP;
