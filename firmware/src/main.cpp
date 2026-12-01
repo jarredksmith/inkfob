@@ -105,7 +105,7 @@ struct PendingFetch {
   bool preexisting;  // was already on the phone before the pager connected
 };
 
-static const char* const FIRMWARE_VERSION = "v2.13";
+static const char* const FIRMWARE_VERSION = "v2.14";
 
 // One write to the phone's control point, carried out by the Bluetooth task.
 struct BleRequest {
@@ -803,7 +803,7 @@ class AppControlCallbacks : public NimBLECharacteristicCallbacks {
     c.cmd = (char)value.data()[0];
     c.len = (uint16_t)min((size_t)(value.size() - 1), sizeof(c.text) - 1);
     memcpy(c.text, value.data() + 1, c.len);
-    bool forMain = (c.cmd == 'I' || c.cmd == 'S' || c.cmd == 'J' || c.cmd == 'Q' || c.cmd == 'W' || c.cmd == 'M');
+    bool forMain = (c.cmd == 'I' || c.cmd == 'S' || c.cmd == 'J' || c.cmd == 'Q' || c.cmd == 'W' || c.cmd == 'M' || c.cmd == 'T' || c.cmd == 'U');
     xQueueSend(forMain ? g_appMainQueue : g_appWorkQueue, &c, 0);
   }
 };
@@ -867,6 +867,9 @@ static void setExpedition(bool on);
 static void openReader(int item, int page);
 static void setFix(const String& text);
 static bool addWaypoint(const String& wanted);
+static bool radioSend(const String& text, uint16_t to);
+static unsigned radioSendFromApp(const String& text, uint16_t to);
+static void radioTellApp();
 static void servicePower();
 static void idleWait(uint32_t ms);
 
@@ -3112,6 +3115,13 @@ static void serviceAppLink() {
     } else if (c.cmd == 'M') {
       addWaypoint(text);
       if (g_screen == SCREEN_WAYPOINTS) markDirty(300);
+    } else if (c.cmd == 'T') {                          // "number<tab>text" from the app's Radio tab
+      int tab = text.indexOf('\t');
+      unsigned id = tab > 0 ? radioSendFromApp(text.substring(tab + 1), (uint16_t)text.substring(0, tab).toInt()) : 0;
+      appNotifyText('t', String(id));
+      if (g_screen == SCREEN_RADIO) markDirty(300);
+    } else if (c.cmd == 'U') {
+      radioTellApp();
     }
   }
 
@@ -3350,10 +3360,16 @@ static bool isGameScreen() {
 
 // ---- LoRa radio (Reyax RYLR998 on the 4-pin header) ----------------------
 // Wiring: module VDD -> 3V3, GND -> GND, RXD -> IO40, TXD -> IO41.
-// Every pager on the same settings hears every message (a group chat). Each
-// message carries an id and a hop count: a pager that hears a new one shows
-// it, answers with a short "seen" note, and passes it on if it has hops left.
+// Everything goes out as a broadcast so that any pager can pass it on, and
+// each message says who it is for (a pager's number, or 0 for everyone):
+//   M~id~hops~fromNumber~fromName~toNumber~text     a message
+//   A~id~fromNumber~fromName                        "I have seen message id"
+//   H~fromNumber~fromName                           "I have just come on"
+// A pager shows a message only if it is for it or for everyone, but relays it
+// either way. A sender keeps its recent messages and sends them again to a
+// pager that says hello without having seen them.
 static const int RADIO_TX_PIN = 40, RADIO_RX_PIN = 41;
+static const int RADIO_TEXT_MAX = 140;
 static bool g_radioOn = false, g_radioFound = false;
 static uint16_t g_radioAddress = 0;
 static String g_radioLine, g_radioName, g_radioVersion;
@@ -3367,14 +3383,27 @@ struct RadioOut {
 static std::vector<RadioOut> g_radioQueue;
 struct RadioMessage {
   String from, text;
+  uint16_t fromNumber, toNumber;
   int rssi;
   int64_t at;
 };
 static std::vector<RadioMessage> g_radioInbox;      // newest first, at most 8
+struct RadioContact {
+  uint16_t number;
+  char name[11];
+};
+static std::vector<RadioContact> g_radioContacts;   // at most 12
+struct RadioSent {                                  // kept so it can be sent again
+  uint16_t id, to;
+  String text;
+  uint32_t atMs, nextTryMs;
+  uint8_t tries;
+  std::vector<uint16_t> seenBy;
+};
+static std::vector<RadioSent> g_radioSent;          // newest first, at most 4
 static uint16_t g_radioSeen[16];
 static int g_radioSeenAt = 0;
-static uint16_t g_radioSentId = 0;
-static String g_radioSentText, g_radioSeenBy;
+static uint16_t g_radioTo = 0;                      // who the next message is for (0 = everyone)
 // Counters shown on the Radio screen, to see where a message gets stuck.
 static int g_radioTxCount = 0, g_radioOkCount = 0, g_radioRxCount = 0, g_radioJunkCount = 0;
 static String g_radioLastErr;
@@ -3385,7 +3414,86 @@ static bool radioKnown(uint16_t id) {
   return false;
 }
 
-// Sends one command and waits for the module's answer (set-up only).
+static void radioQueue(const String& payload, uint32_t afterMs, uint16_t id) {
+  if (g_radioQueue.size() >= 14) return;
+  g_radioQueue.push_back({payload, millis() + afterMs, id});
+}
+
+static String radioNameOf(uint16_t number) {
+  if (number == 0) return "Everyone";
+  if (number == g_radioAddress) return g_radioName;
+  for (const RadioContact& c : g_radioContacts) if (c.number == number) return c.name;
+  return "#" + String(number);
+}
+
+static void radioTellApp();
+
+// Remembers a pager that has been heard. Returns true if it is new or renamed.
+static bool radioMeet(uint16_t number, const String& name) {
+  if (number == 0 || number == g_radioAddress || !name.length()) return false;
+  for (RadioContact& c : g_radioContacts) {
+    if (c.number != number) continue;
+    if (name == c.name) return false;
+    strncpy(c.name, name.substring(0, 10).c_str(), sizeof(c.name) - 1);
+    g_prefs.putBytes("rcon", g_radioContacts.data(), g_radioContacts.size() * sizeof(RadioContact));
+    return true;
+  }
+  if (g_radioContacts.size() >= 12) g_radioContacts.erase(g_radioContacts.begin());
+  RadioContact c = {};
+  c.number = number;
+  strncpy(c.name, name.substring(0, 10).c_str(), sizeof(c.name) - 1);
+  g_radioContacts.push_back(c);
+  g_prefs.putBytes("rcon", g_radioContacts.data(), g_radioContacts.size() * sizeof(RadioContact));
+  return true;
+}
+
+// The inbox lives in a small hidden file so it survives a restart.
+static void radioSaveInbox() {
+  File f = g_fsReady ? LittleFS.open("/radio.list", "w") : File();
+  if (!f) return;
+  for (const RadioMessage& m : g_radioInbox)
+    f.printf("%lld\t%u\t%u\t%d\t%s\t%s\n", (long long)m.at, (unsigned)m.fromNumber, (unsigned)m.toNumber,
+             m.rssi, m.from.c_str(), m.text.c_str());
+  f.close();
+}
+
+static void radioLoad() {
+  static bool loaded = false;
+  if (loaded) return;
+  loaded = true;
+  size_t len = g_prefs.getBytesLength("rcon");
+  if (len > 0 && len % sizeof(RadioContact) == 0 && len <= 12 * sizeof(RadioContact)) {
+    g_radioContacts.resize(len / sizeof(RadioContact));
+    g_prefs.getBytes("rcon", g_radioContacts.data(), len);
+    for (RadioContact& c : g_radioContacts) c.name[sizeof(c.name) - 1] = 0;
+  }
+  File f = g_fsReady ? LittleFS.open("/radio.list", "r") : File();
+  while (f && f.available() && g_radioInbox.size() < 8) {
+    String line = f.readStringUntil('\n');
+    String part[6];
+    int n = 0, from = 0;
+    while (n < 5) {
+      int tab = line.indexOf('\t', from);
+      if (tab < 0) break;
+      part[n++] = line.substring(from, tab);
+      from = tab + 1;
+    }
+    part[n++] = line.substring(from);
+    if (n < 6) continue;
+    RadioMessage m = {part[4], part[5], (uint16_t)part[1].toInt(), (uint16_t)part[2].toInt(),
+                      (int)part[3].toInt(), (int64_t)atoll(part[0].c_str())};
+    g_radioInbox.push_back(m);
+  }
+  if (f) f.close();
+}
+
+// Tells the phone app who this pager is and whom it knows.
+static void radioTellApp() {
+  if (!g_appListening) return;
+  appNotifyText('u', String(g_radioAddress) + "\t" + g_radioName + "\t" + String(g_radioOn && g_radioFound ? 1 : 0));
+  for (const RadioContact& c : g_radioContacts) appNotifyText('c', String(c.number) + "\t" + c.name);
+}
+
 static String g_radioHeard;      // what came back from the last command, for fault-finding
 static bool radioCommand(const String& command, String* answer = nullptr, uint32_t waitMs = 500) {
   while (Serial1.available()) Serial1.read();
@@ -3465,30 +3573,55 @@ static void radioSetOn(bool on) {
   if (radioCommand("AT+VER?", &version)) g_radioVersion = version.substring(version.indexOf('=') + 1);
   if (!ok) g_radioNote = "The radio answered but refused a setting.";
   g_radioActiveMs = millis();
+  radioLoad();
+  // Say hello, so pagers holding messages for this one send them again.
+  String hello = "H~" + String(g_radioAddress) + "~" + g_radioName;
+  radioQueue(hello, 1200, 0);
+  radioQueue(hello, 4000, 0);
+  radioTellApp();
 }
 
-static void radioQueue(const String& payload, uint32_t afterMs, uint16_t id) {
-  if (g_radioQueue.size() >= 12) return;
-  g_radioQueue.push_back({payload, millis() + afterMs, id});
+
+static String radioMessagePayload(const RadioSent& m, int hops) {
+  return "M~" + String(m.id, HEX) + "~" + String(hops) + "~" + String(g_radioAddress) + "~" + g_radioName + "~" +
+         String(m.to) + "~" + m.text;
 }
 
-// Sends a message to everyone in range. It is repeated a few times, because a
-// napping pager only catches the tail of the first one.
-static bool radioSend(const String& text) {
+// Sends a message to one pager (its number) or to everyone (0). It is repeated
+// a few times now, and again later if the pager it is for has not seen it.
+static bool radioSend(const String& text, uint16_t to) {
   if (!g_radioOn || !g_radioFound) return false;
   String clean = text;
   clean.trim();
   clean.replace('\n', ' ');
   clean.replace("~", "-");
-  clean = clean.substring(0, 180);
+  clean.replace("\t", " ");
+  clean = clean.substring(0, RADIO_TEXT_MAX);
   if (!clean.length()) return false;
-  g_radioSentId = (uint16_t)(esp_random() & 0xFFFF);
-  radioKnown(g_radioSentId);
-  g_radioSentText = clean;
-  g_radioSeenBy = "";
-  String payload = "M~" + String(g_radioSentId, HEX) + "~3~" + g_radioName + "~" + clean;
-  for (int i = 0; i < 3; i++) radioQueue(payload, i * 1800, g_radioSentId);
+  RadioSent m;
+  m.id = (uint16_t)(esp_random() & 0xFFFF);
+  m.to = to;
+  m.text = clean;
+  m.atMs = millis();
+  m.nextTryMs = millis() + 30000;
+  m.tries = 0;
+  radioKnown(m.id);
+  g_radioSent.insert(g_radioSent.begin(), m);
+  if (g_radioSent.size() > 4) g_radioSent.pop_back();
+  String payload = radioMessagePayload(m, 3);
+  for (int i = 0; i < 3; i++) radioQueue(payload, i * 1800, m.id);
   return true;
+}
+
+// For the phone app: returns the new message's id, or 0 if it could not be sent.
+static unsigned radioSendFromApp(const String& text, uint16_t to) {
+  return radioSend(text, to) ? (unsigned)g_radioSent[0].id : 0;
+}
+
+static String radioSeenText(const RadioSent& m) {
+  String names;
+  for (uint16_t n : m.seenBy) names += (names.length() ? ", " : "") + radioNameOf(n);
+  return names;
 }
 
 static void radioHandle(const String& line) {
@@ -3507,38 +3640,73 @@ static void radioHandle(const String& line) {
   if (length <= 0 || c2 + 1 + length > (int)line.length()) return;
   String data = line.substring(c2 + 1, c2 + 1 + length);
   g_radioRssi = line.substring(c2 + 2 + length).toInt();
-  String part[5];
+  String part[7];
   int n = 0, from = 0;
-  while (n < 4) {
+  while (n < 6) {
     int tilde = data.indexOf('~', from);
     if (tilde < 0) break;
     part[n++] = data.substring(from, tilde);
     from = tilde + 1;
   }
   part[n++] = data.substring(from);
-  uint16_t id = (uint16_t)strtoul(part[1].c_str(), nullptr, 16);
-  if (part[0] == "A" && n >= 3) {                       // someone saw a message
-    if (id == g_radioSentId && g_radioSeenBy.indexOf(part[2]) < 0) {
-      g_radioSeenBy += (g_radioSeenBy.length() ? ", " : "") + part[2];
-      for (size_t i = g_radioQueue.size(); i-- > 0;)    // no need to repeat it again
-        if (g_radioQueue[i].id == id && g_radioQueue[i].payload.startsWith("M~" + part[1] + "~3~")) g_radioQueue.erase(g_radioQueue.begin() + i);
+
+  if (part[0] == "H" && n >= 3) {                       // a pager has just come on
+    uint16_t who = (uint16_t)part[1].toInt();
+    if (radioMeet(who, part[2])) radioTellApp();
+    uint32_t wait = 1500 + esp_random() % 1500;
+    for (RadioSent& m : g_radioSent) {                  // send it anything it has missed
+      if (m.to != 0 && m.to != who) continue;
+      if (std::find(m.seenBy.begin(), m.seenBy.end(), who) != m.seenBy.end()) continue;
+      if (millis() - m.atMs > 12UL * 3600UL * 1000UL) continue;
+      String payload = radioMessagePayload(m, 2);
+      radioQueue(payload, wait, m.id);
+      radioQueue(payload, wait + 1800, m.id);
+      wait += 3600;
+    }
+    return;
+  }
+  if (part[0] == "A" && n >= 4) {                       // someone saw a message
+    uint16_t id = (uint16_t)strtoul(part[1].c_str(), nullptr, 16);
+    uint16_t who = (uint16_t)part[2].toInt();
+    if (radioMeet(who, part[3])) radioTellApp();
+    for (RadioSent& m : g_radioSent) {
+      if (m.id != id || std::find(m.seenBy.begin(), m.seenBy.end(), who) != m.seenBy.end()) continue;
+      m.seenBy.push_back(who);
+      for (size_t i = g_radioQueue.size(); i-- > 0;)    // one fewer reason to repeat it
+        if (g_radioQueue[i].id == id && m.to == who) g_radioQueue.erase(g_radioQueue.begin() + i);
+      if (g_appListening) appNotifyText('s', String(id) + "\t" + radioSeenText(m));
       if (g_screen == SCREEN_RADIO) markDirty(200);
     }
     return;
   }
-  if (part[0] != "M" || n < 5 || radioKnown(id)) return;
-  RadioMessage m = {part[3].substring(0, 10), part[4], g_radioRssi, clockSeconds()};
-  g_radioInbox.insert(g_radioInbox.begin(), m);
-  if (g_radioInbox.size() > 8) g_radioInbox.pop_back();
-  g_radioUnread++;
-  radioQueue("A~" + part[1] + "~" + g_radioName, 300 + esp_random() % 700, id);
+  if (part[0] != "M" || n < 7) return;
+  uint16_t id = (uint16_t)strtoul(part[1].c_str(), nullptr, 16);
+  uint16_t fromNumber = (uint16_t)part[3].toInt(), toNumber = (uint16_t)part[5].toInt();
+  bool forMe = toNumber == 0 || toNumber == g_radioAddress;
+  if (fromNumber == g_radioAddress) return;             // my own message coming back through a relay
+  if (forMe) {                                          // say so again for a repeat, in case the first reply was lost
+    String seen = "A~" + part[1] + "~" + String(g_radioAddress) + "~" + g_radioName;
+    bool waiting = false;
+    for (const RadioOut& out : g_radioQueue) waiting = waiting || out.payload == seen;
+    if (!waiting) radioQueue(seen, 300 + esp_random() % 700, 0);
+  }
+  if (radioKnown(id)) return;
+  if (radioMeet(fromNumber, part[4])) radioTellApp();
   int hops = part[2].toInt();
-  if (hops > 0) {                                       // pass it on, twice, for pagers that were napping
-    String onward = "M~" + part[1] + "~" + String(hops - 1) + "~" + part[3] + "~" + part[4];
+  if (hops > 0 && toNumber != g_radioAddress) {         // pass it on, twice
+    String onward = "M~" + part[1] + "~" + String(hops - 1) + "~" + part[3] + "~" + part[4] + "~" + part[5] + "~" + part[6];
     uint32_t wait = 900 + esp_random() % 900;
     radioQueue(onward, wait, id);
     radioQueue(onward, wait + 1800, id);
   }
+  if (!forMe) return;
+  RadioMessage m = {part[4].substring(0, 10), part[6], fromNumber, toNumber, g_radioRssi, clockSeconds()};
+  g_radioInbox.insert(g_radioInbox.begin(), m);
+  if (g_radioInbox.size() > 8) g_radioInbox.pop_back();
+  radioSaveInbox();
+  g_radioUnread++;
+  if (g_appListening)
+    appNotifyText('r', String(fromNumber) + "\t" + m.from + "\t" + String(toNumber) + "\t" + String(g_radioRssi) + "\t" + m.text);
   blinkLed(3);
   g_lastActivityMs = millis();
   if (g_screen == SCREEN_HOME || g_screen == SCREEN_RADIO) {   // show it straight away
@@ -3564,6 +3732,14 @@ static void serviceRadio() {
     }
   }
   uint32_t now = millis();
+  // A message for one pager that it has not seen yet is tried again now and then.
+  for (RadioSent& m : g_radioSent) {
+    if (m.to == 0 || !m.seenBy.empty() || m.tries >= 8 || (int32_t)(now - m.nextTryMs) < 0) continue;
+    static const uint32_t GAPS[8] = {90000, 300000, 600000, 1800000, 1800000, 3600000, 3600000, 3600000};
+    m.nextTryMs = now + GAPS[m.tries++];
+    radioQueue(radioMessagePayload(m, 3), 0, m.id);
+    radioQueue(radioMessagePayload(m, 3), 1800, m.id);
+  }
   if (now - g_radioLastTxMs < 900) return;               // one transmission at a time
   for (size_t i = 0; i < g_radioQueue.size(); i++) {
     if ((int32_t)(now - g_radioQueue[i].at) < 0) continue;
@@ -3571,8 +3747,8 @@ static void serviceRadio() {
     Serial1.print("AT+SEND=0," + String(payload.length()) + "," + payload + "\r\n");
     g_radioTxCount++;
     g_radioLastTxMs = g_radioActiveMs = now;
-    if (g_screen == SCREEN_RADIO && g_radioMode == 0) markDirty(1200);
     g_radioQueue.erase(g_radioQueue.begin() + i);
+    if (g_screen == SCREEN_RADIO && g_radioMode == 0) markDirty(1200);
     break;
   }
 }
@@ -3582,27 +3758,35 @@ static void serviceRadio() {
 // waking on the first byte did not work on the real hardware.
 static bool radioBusy() { return g_radioOn && g_radioFound; }
 
+static const int RADIO_ROWS = 6;
+
 static String radioLabel(int i) {
   switch (i) {
     case 0: return "Send a ping";
     case 1: return "Write a message";
-    case 2: return g_radioUnread ? "Inbox (" + String(g_radioUnread) + " new)" : "Inbox (" + String((int)g_radioInbox.size()) + ")";
-    case 3:
+    case 2: return "To: " + radioNameOf(g_radioTo) + (g_radioContacts.empty() ? "" : "  (press to change)");
+    case 3: return g_radioUnread ? "Inbox (" + String(g_radioUnread) + " new)" : "Inbox (" + String((int)g_radioInbox.size()) + ")";
+    case 4:
       if (!g_radioOn) return "Radio: Off";
       return g_radioFound ? "Radio: On  (I am " + g_radioName + ")" : String("Radio: not found - try again");
-    default:
-      if (!g_radioSentText.length()) return "Nothing sent yet";
-      return g_radioSeenBy.length() ? "Seen by " + g_radioSeenBy : String("Sent, no one has answered yet");
+    default: {
+      if (g_radioSent.empty()) return "Nothing sent yet";
+      String seen = radioSeenText(g_radioSent[0]);
+      return seen.length() ? "Seen by " + seen : String("Sent, no one has answered yet");
+    }
   }
 }
 
-static String radioInboxLabel(int i) { return g_radioInbox[i].from + ": " + g_radioInbox[i].text; }
+static String radioInboxLabel(int i) {
+  const RadioMessage& m = g_radioInbox[i];
+  return (m.toNumber ? "> " : "") + m.from + ": " + m.text;
+}
 
 static void drawRadio() {
   if (g_radioMode == 2 && g_radioOpen < (int)g_radioInbox.size()) {
     const RadioMessage& m = g_radioInbox[g_radioOpen];
     String when = agoText(m.at);
-    drawHeader("FROM " + m.from, when.length() ? when : String("EXIT = back"));
+    drawHeader("FROM " + m.from + (m.toNumber ? " (to you)" : " (to all)"), when.length() ? when : String("EXIT = back"));
     g_canvas.setFont(nullptr);
     g_canvas.setTextSize(1);
     g_canvas.setTextColor(1);
@@ -3624,12 +3808,12 @@ static void drawRadio() {
     return;
   }
   drawHeader("RADIO", g_radioFound && g_radioOn && g_radioRssi ? "last " + String(g_radioRssi) + " dBm" : String("EXIT = back"));
-  drawRows(5, g_radioSel, 0, radioLabel);
-  if (g_radioNote.length()) drawHint(g_radioNote, 96);
+  drawRows(RADIO_ROWS, g_radioSel, 0, radioLabel);
+  if (g_radioNote.length()) drawHint(g_radioNote, 98);
   else if (g_radioOn && g_radioFound)
     drawHint("sent " + String(g_radioTxCount) + " ok " + String(g_radioOkCount) + (g_radioLastErr.length() ? " " + g_radioLastErr : String("")) +
-             "  heard " + String(g_radioRxCount) + " junk " + String(g_radioJunkCount), 96);
-  if (g_radioFound && g_radioVersion.length()) drawHint("Module " + g_radioVersion.substring(0, 24) + "  #" + String(g_radioAddress), 108);
+             "  heard " + String(g_radioRxCount) + " junk " + String(g_radioJunkCount), 98);
+  if (g_radioFound) drawHint("My number " + String(g_radioAddress) + "   " + g_radioVersion.substring(0, 16), 110);
 }
 
 static void writeOpen();
@@ -3637,7 +3821,9 @@ static void openMainMenu();
 
 static void radioPress(int pin) {
   if (g_radioMode == 2) {
-    if (pin == PIN_CLICK) {                              // reply
+    if (pin == PIN_CLICK) {                              // reply, privately if it came privately
+      if (g_radioOpen < (int)g_radioInbox.size())
+        g_radioTo = g_radioInbox[g_radioOpen].toNumber ? g_radioInbox[g_radioOpen].fromNumber : 0;
       g_backTo = SCREEN_RADIO;
       g_radioMode = 0;
       writeOpen();
@@ -3651,12 +3837,12 @@ static void radioPress(int pin) {
     int count = (int)g_radioInbox.size();
     if (pin == PIN_UP && g_radioSel > 0) g_radioSel--;
     if (pin == PIN_DOWN && g_radioSel < count - 1) g_radioSel++;
-    if (pin == PIN_EXIT || pin == PIN_MENU) { g_radioMode = 0; g_radioSel = 2; }
+    if (pin == PIN_EXIT || pin == PIN_MENU) { g_radioMode = 0; g_radioSel = 3; }
     if (pin == PIN_CLICK && count > 0) { g_radioOpen = g_radioSel; g_radioMode = 2; }
     return;
   }
   if (pin == PIN_UP && g_radioSel > 0) g_radioSel--;
-  if (pin == PIN_DOWN && g_radioSel < 4) g_radioSel++;
+  if (pin == PIN_DOWN && g_radioSel < RADIO_ROWS - 1) g_radioSel++;
   if (pin == PIN_EXIT) {
     openMainMenu();
     g_menuSel = 0;
@@ -3665,16 +3851,26 @@ static void radioPress(int pin) {
   if (pin != PIN_CLICK) return;
   g_radioNote = "";
   if (g_radioSel == 0) {
-    g_radioNote = radioSend("Ping") ? "Ping sent." : "Turn the radio on first (4th row).";
+    g_radioNote = radioSend("Ping", g_radioTo) ? "Ping sent to " + radioNameOf(g_radioTo) + "." : String("Turn the radio on first (5th row).");
   } else if (g_radioSel == 1) {
     g_backTo = SCREEN_RADIO;
     writeOpen();
     g_screen = SCREEN_WRITE;
-  } else if (g_radioSel == 2) {
+  } else if (g_radioSel == 2) {                          // step through Everyone and each known pager
+    if (g_radioContacts.empty()) {
+      g_radioNote = "No one else heard yet. They appear here.";
+    } else if (g_radioTo == 0) {
+      g_radioTo = g_radioContacts[0].number;
+    } else {
+      size_t at = 0;
+      while (at < g_radioContacts.size() && g_radioContacts[at].number != g_radioTo) at++;
+      g_radioTo = at + 1 < g_radioContacts.size() ? g_radioContacts[at + 1].number : 0;
+    }
+  } else if (g_radioSel == 3) {
     g_radioMode = 1;
     g_radioSel = g_radioTop = 0;
     g_radioUnread = 0;
-  } else if (g_radioSel == 3) {
+  } else if (g_radioSel == 4) {
     radioSetOn(!(g_radioOn && g_radioFound));
   }
 }
@@ -3968,10 +4164,10 @@ static void writePress(int pin) {
         case 0: g_wMode = W_TYPE; break;
         case 1: g_wSel = g_wTop = 0; g_wMode = W_PHRASES; break;
         case 2:
-          if (radioSend(g_wText)) {
+          if (radioSend(g_wText, g_radioTo)) {
             g_wText = "";
             g_prefs.remove("draft");
-            g_wNote = "Sent by radio";
+            g_wNote = "Sent to " + radioNameOf(g_radioTo);
           } else {
             g_wNote = g_wText.length() ? "The radio is off: Menu > Radio" : "Nothing to send yet.";
           }

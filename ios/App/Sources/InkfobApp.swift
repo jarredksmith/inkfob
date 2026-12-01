@@ -14,6 +14,7 @@ struct InkfobApp: App {
                 .environmentObject(hub.feeds)
                 .environmentObject(hub.extras)
                 .environmentObject(hub.ringer)
+                .environmentObject(hub.radio)
                 .onChange(of: phase) { _, now in
                     if now == .active { hub.cameToFront() }
                 }
@@ -27,10 +28,21 @@ final class Hub: ObservableObject {
     let feeds = Feeds()
     let extras = Extras()
     let ringer = Ringer()
+    let radio = RadioStore()
 
     init() {
         link.onRefreshRequest = { [weak self] in self?.pushHomeLines() }
         link.onFindPhone = { [weak self] in self?.ringer.ring() }
+        link.onRadio = { [weak self] kind, text in
+            guard let radio = self?.radio else { return }
+            switch kind {
+            case "r": radio.received(text)
+            case "s": radio.seen(text)
+            case "t": radio.sendAnswered(text)
+            case "u": radio.aboutMe(text)
+            default: radio.contact(text)
+            }
+        }
     }
 
     func cameToFront() {
@@ -68,6 +80,7 @@ struct RootView: View {
     var body: some View {
         TabView {
             HomeView().tabItem { Label("Pager", systemImage: "rectangle.inset.filled") }
+            RadioView().tabItem { Label("Radio", systemImage: "antenna.radiowaves.left.and.right") }
             FacesView().tabItem { Label("Faces", systemImage: "square.on.square") }
             FilesView().tabItem { Label("Files", systemImage: "doc.text") }
             PagerSettingsView().tabItem { Label("Settings", systemImage: "slider.horizontal.3") }

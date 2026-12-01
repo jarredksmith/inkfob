@@ -37,6 +37,8 @@ final class PagerLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
     var onRefreshRequest: (() -> Void)?
     /// Called when someone uses the pager's "Find my phone" tool.
     var onFindPhone: (() -> Void)?
+    /// Radio news from the pager: the event letter (r, s, t, u or c) and its text.
+    var onRadio: ((Character, String) -> Void)?
 
     private var central: CBCentralManager!
     private var pager: CBPeripheral?
@@ -172,6 +174,16 @@ final class PagerLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
         send("J", Data(slots.joined(separator: "\n").utf8))
     }
 
+    /// Asks the pager to send a radio message to one pager (its number) or to everyone (0).
+    func sendRadio(to number: Int, text: String) {
+        send("T", Data("\(number)\t\(Self.plain(text, limit: 140))".utf8))
+    }
+
+    /// Asks the pager who it is on the radio and which pagers it knows.
+    func requestRadio() {
+        if isReady { send("U") }
+    }
+
     /// The phone's position, kept by the pager for its Waypoints tool.
     func sendFix(lat: Double, lon: Double, accuracy: Double, age: Double) {
         send("W", Data(String(format: "%.6f,%.6f,%.0f,%.0f", lat, lon, accuracy, age).utf8))
@@ -295,6 +307,8 @@ final class PagerLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
             if transferActive { transferProgress = 1; finishTransfer(true, text.isEmpty ? "Done." : "Done: \(text).") }
         case "X":
             if transferActive { finishTransfer(false, "The pager said: \(text)") } else { lastMessage = text }
+        case "r", "s", "t", "u", "c":
+            onRadio?(Character(UnicodeScalar(kind)), text)
         case "g":
             settingsBuffer += text
         case "h":
