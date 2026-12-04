@@ -105,7 +105,7 @@ struct PendingFetch {
   bool preexisting;  // was already on the phone before the pager connected
 };
 
-static const char* const FIRMWARE_VERSION = "v2.14";
+static const char* const FIRMWARE_VERSION = "v2.15";
 
 // One write to the phone's control point, carried out by the Bluetooth task.
 struct BleRequest {
@@ -3406,7 +3406,8 @@ static int g_radioSeenAt = 0;
 static uint16_t g_radioTo = 0;                      // who the next message is for (0 = everyone)
 // Counters shown on the Radio screen, to see where a message gets stuck.
 static int g_radioTxCount = 0, g_radioOkCount = 0, g_radioRxCount = 0, g_radioJunkCount = 0;
-static String g_radioLastErr;
+static String g_radioLastErr, g_radioJunkSample;
+static uint32_t g_radioTxGapMs = 900;
 
 static bool radioKnown(uint16_t id) {
   for (uint16_t seen : g_radioSeen) if (seen == id) return true;
@@ -3562,7 +3563,7 @@ static void radioSetOn(bool on) {
   int space = g_radioName.indexOf(' ');
   if (space > 0) g_radioName = g_radioName.substring(0, space);
   g_radioName.replace("~", "");
-  if (!g_radioName.length()) g_radioName = "Fob" + String(g_radioAddress % 1000);
+  if (!g_radioName.length() || g_radioName == "Your") g_radioName = "Fob" + String(g_radioAddress % 1000);
   g_radioName = g_radioName.substring(0, 10);
   bool ok = radioCommand("AT+MODE=0");
   ok = radioCommand("AT+BAND=915000000") && ok;
@@ -3609,7 +3610,9 @@ static bool radioSend(const String& text, uint16_t to) {
   g_radioSent.insert(g_radioSent.begin(), m);
   if (g_radioSent.size() > 4) g_radioSent.pop_back();
   String payload = radioMessagePayload(m, 3);
-  for (int i = 0; i < 3; i++) radioQueue(payload, i * 1800, m.id);
+  radioQueue(payload, 0, m.id);                          // gaps leave room for the reply and a relay
+  radioQueue(payload, 3500 + esp_random() % 700, m.id);
+  radioQueue(payload, 7500 + esp_random() % 1000, m.id);
   return true;
 }
 
@@ -3618,18 +3621,31 @@ static unsigned radioSendFromApp(const String& text, uint16_t to) {
   return radioSend(text, to) ? (unsigned)g_radioSent[0].id : 0;
 }
 
+static bool radioMine(uint16_t id) {
+  for (const RadioSent& m : g_radioSent) if (m.id == id) return true;
+  return false;
+}
+
 static String radioSeenText(const RadioSent& m) {
   String names;
   for (uint16_t n : m.seenBy) names += (names.length() ? ", " : "") + radioNameOf(n);
   return names;
 }
 
-static void radioHandle(const String& line) {
+static void radioHandle(const String& raw) {
   // +RCV=<address>,<length>,<data>,<RSSI>,<SNR>
-  if (line == "+OK") { g_radioOkCount++; return; }
-  if (line.startsWith("+ERR")) { g_radioLastErr = line.substring(1, 9); return; }
-  if (!line.startsWith("+RCV=")) {
-    if (line.length()) g_radioJunkCount++;
+  // Stray bytes can land in front of a reply (the transmitter sits right next
+  // to the serial wires), so look for the reply anywhere in the line.
+  String line = raw;
+  int rcv = line.indexOf("+RCV=");
+  if (rcv > 0) line = line.substring(rcv);
+  if (rcv < 0) {
+    if (line.indexOf("+ERR") >= 0) { g_radioLastErr = line.substring(line.indexOf("+ERR") + 1, line.indexOf("+ERR") + 9); return; }
+    if (line.indexOf("+OK") >= 0) { g_radioOkCount++; return; }
+    if (line.length()) {
+      g_radioJunkCount++;
+      g_radioJunkSample = line.substring(0, 14);
+    }
     return;
   }
   g_radioRxCount++;
@@ -3660,8 +3676,8 @@ static void radioHandle(const String& line) {
       if (millis() - m.atMs > 12UL * 3600UL * 1000UL) continue;
       String payload = radioMessagePayload(m, 2);
       radioQueue(payload, wait, m.id);
-      radioQueue(payload, wait + 1800, m.id);
-      wait += 3600;
+      radioQueue(payload, wait + 3500, m.id);
+      wait += 7000;
     }
     return;
   }
@@ -3669,11 +3685,19 @@ static void radioHandle(const String& line) {
     uint16_t id = (uint16_t)strtoul(part[1].c_str(), nullptr, 16);
     uint16_t who = (uint16_t)part[2].toInt();
     if (radioMeet(who, part[3])) radioTellApp();
+    for (size_t i = g_radioQueue.size(); i-- > 0;)      // no need to pass on what has arrived
+      if (g_radioQueue[i].id == id && g_radioQueue[i].payload.indexOf("~" + String(who) + "~") > 0 &&
+          g_radioQueue[i].payload.startsWith("M~") && !radioMine(id))
+        g_radioQueue.erase(g_radioQueue.begin() + i);
     for (RadioSent& m : g_radioSent) {
       if (m.id != id || std::find(m.seenBy.begin(), m.seenBy.end(), who) != m.seenBy.end()) continue;
       m.seenBy.push_back(who);
-      for (size_t i = g_radioQueue.size(); i-- > 0;)    // one fewer reason to repeat it
-        if (g_radioQueue[i].id == id && m.to == who) g_radioQueue.erase(g_radioQueue.begin() + i);
+      bool keptOne = false;                             // fewer reasons to repeat it
+      for (size_t i = g_radioQueue.size(); i-- > 0;) {
+        if (g_radioQueue[i].id != id) continue;
+        if (m.to == 0 && !keptOne) { keptOne = true; continue; }   // one more copy for anyone else
+        g_radioQueue.erase(g_radioQueue.begin() + i);
+      }
       if (g_appListening) appNotifyText('s', String(id) + "\t" + radioSeenText(m));
       if (g_screen == SCREEN_RADIO) markDirty(200);
     }
@@ -3688,16 +3712,14 @@ static void radioHandle(const String& line) {
     String seen = "A~" + part[1] + "~" + String(g_radioAddress) + "~" + g_radioName;
     bool waiting = false;
     for (const RadioOut& out : g_radioQueue) waiting = waiting || out.payload == seen;
-    if (!waiting) radioQueue(seen, 300 + esp_random() % 700, 0);
+    if (!waiting) radioQueue(seen, 250 + esp_random() % 400, 0);
   }
   if (radioKnown(id)) return;
   if (radioMeet(fromNumber, part[4])) radioTellApp();
   int hops = part[2].toInt();
-  if (hops > 0 && toNumber != g_radioAddress) {         // pass it on, twice
+  if (hops > 0 && toNumber != g_radioAddress) {         // pass it on
     String onward = "M~" + part[1] + "~" + String(hops - 1) + "~" + part[3] + "~" + part[4] + "~" + part[5] + "~" + part[6];
-    uint32_t wait = 900 + esp_random() % 900;
-    radioQueue(onward, wait, id);
-    radioQueue(onward, wait + 1800, id);
+    radioQueue(onward, 1200 + esp_random() % 600, id);   // once, after my own reply has gone
   }
   if (!forMe) return;
   RadioMessage m = {part[4].substring(0, 10), part[6], fromNumber, toNumber, g_radioRssi, clockSeconds()};
@@ -3727,7 +3749,7 @@ static void serviceRadio() {
     if (c == '\n') {
       radioHandle(g_radioLine);
       g_radioLine = "";
-    } else if (g_radioLine.length() < 300) {
+    } else if (c >= 32 && c < 127 && g_radioLine.length() < 300) {
       g_radioLine += c;
     }
   }
@@ -3738,14 +3760,15 @@ static void serviceRadio() {
     static const uint32_t GAPS[8] = {90000, 300000, 600000, 1800000, 1800000, 3600000, 3600000, 3600000};
     m.nextTryMs = now + GAPS[m.tries++];
     radioQueue(radioMessagePayload(m, 3), 0, m.id);
-    radioQueue(radioMessagePayload(m, 3), 1800, m.id);
+    radioQueue(radioMessagePayload(m, 3), 3500, m.id);
   }
-  if (now - g_radioLastTxMs < 900) return;               // one transmission at a time
+  if (now - g_radioLastTxMs < g_radioTxGapMs) return;               // one transmission at a time
   for (size_t i = 0; i < g_radioQueue.size(); i++) {
     if ((int32_t)(now - g_radioQueue[i].at) < 0) continue;
     const String& payload = g_radioQueue[i].payload;
     Serial1.print("AT+SEND=0," + String(payload.length()) + "," + payload + "\r\n");
     g_radioTxCount++;
+    g_radioTxGapMs = 450 + payload.length() * 6;        // time on the air, plus a breath
     g_radioLastTxMs = g_radioActiveMs = now;
     g_radioQueue.erase(g_radioQueue.begin() + i);
     if (g_screen == SCREEN_RADIO && g_radioMode == 0) markDirty(1200);
@@ -3813,7 +3836,8 @@ static void drawRadio() {
   else if (g_radioOn && g_radioFound)
     drawHint("sent " + String(g_radioTxCount) + " ok " + String(g_radioOkCount) + (g_radioLastErr.length() ? " " + g_radioLastErr : String("")) +
              "  heard " + String(g_radioRxCount) + " junk " + String(g_radioJunkCount), 98);
-  if (g_radioFound) drawHint("My number " + String(g_radioAddress) + "   " + g_radioVersion.substring(0, 16), 110);
+  if (g_radioFound) drawHint("My number " + String(g_radioAddress) + "   " +
+                             (g_radioJunkSample.length() ? "junk: " + g_radioJunkSample : g_radioVersion.substring(0, 16)), 110);
 }
 
 static void writeOpen();
