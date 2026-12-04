@@ -76,6 +76,7 @@ final class RadioStore: ObservableObject {
     func received(_ body: String) {
         let parts = body.split(separator: "\t", maxSplits: 4, omittingEmptySubsequences: false).map(String.init)
         guard parts.count == 5, let from = Int(parts[0]), let to = Int(parts[2]) else { return }
+        radioOn = true
         meet(number: from, name: parts[1])
         let thread = to == 0 ? 0 : from
         messages.append(Message(thread: thread, mine: false, fromName: name(of: from), text: parts[4], rssi: Int(parts[3])))
@@ -95,6 +96,7 @@ final class RadioStore: ObservableObject {
         let id = Int(body) ?? 0
         messages[at].radioId = id == 0 ? nil : id
         messages[at].status = id == 0 ? "Not sent: the pager's radio is off" : "Sent"
+        if id != 0 { radioOn = true }
     }
 
     // "id<tab>names"
@@ -108,7 +110,7 @@ final class RadioStore: ObservableObject {
     // "number<tab>name<tab>on"
     func aboutMe(_ body: String) {
         let parts = body.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
-        guard parts.count == 3 else { return }
+        guard parts.count >= 3 else { return }
         myNumber = Int(parts[0]) ?? 0
         myName = parts[1]
         radioOn = parts[2] == "1"
@@ -140,7 +142,7 @@ struct RadioView: View {
                 Section {
                     if !link.isReady {
                         Text("Connect the pager to send and receive.").foregroundStyle(.secondary)
-                    } else if radio.myNumber == 0 || !radio.radioOn {
+                    } else if !radio.radioOn {
                         Text("The pager's radio is off or not fitted. Turn it on from the pager: Menu > Radio > Radio: Off.")
                             .font(.callout)
                     } else {
@@ -204,7 +206,7 @@ struct RadioChat: View {
     @State private var draft = ""
 
     private var canSend: Bool {
-        link.isReady && radio.radioOn && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        link.isReady && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
@@ -235,13 +237,13 @@ struct RadioChat: View {
             }
             .padding(10)
             if !link.isReady || !radio.radioOn {
-                Text(link.isReady ? "The pager's radio is off." : "The pager is not connected.")
+                Text(link.isReady ? "The pager has not said its radio is on. You can still try to send." : "The pager is not connected.")
                     .font(.footnote).foregroundStyle(.secondary).padding(.bottom, 6)
             }
         }
         .navigationTitle(radio.name(of: number))
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { radio.openThread = number; radio.unread[number] = 0 }
+        .onAppear { radio.openThread = number; radio.unread[number] = 0; link.requestRadio() }
         .onDisappear { radio.openThread = nil }
     }
 

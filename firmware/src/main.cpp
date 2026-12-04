@@ -105,7 +105,7 @@ struct PendingFetch {
   bool preexisting;  // was already on the phone before the pager connected
 };
 
-static const char* const FIRMWARE_VERSION = "v2.15";
+static const char* const FIRMWARE_VERSION = "v2.16";
 
 // One write to the phone's control point, carried out by the Bluetooth task.
 struct BleRequest {
@@ -3118,6 +3118,7 @@ static void serviceAppLink() {
     } else if (c.cmd == 'T') {                          // "number<tab>text" from the app's Radio tab
       int tab = text.indexOf('\t');
       unsigned id = tab > 0 ? radioSendFromApp(text.substring(tab + 1), (uint16_t)text.substring(0, tab).toInt()) : 0;
+      vTaskDelay(pdMS_TO_TICKS(40));
       appNotifyText('t', String(id));
       if (g_screen == SCREEN_RADIO) markDirty(300);
     } else if (c.cmd == 'U') {
@@ -3492,7 +3493,14 @@ static void radioLoad() {
 static void radioTellApp() {
   if (!g_appListening) return;
   appNotifyText('u', String(g_radioAddress) + "\t" + g_radioName + "\t" + String(g_radioOn && g_radioFound ? 1 : 0));
-  for (const RadioContact& c : g_radioContacts) appNotifyText('c', String(c.number) + "\t" + c.name);
+  // Spaced out: replies sent back to back reached the phone as one, and the
+  // first (whether the radio is on) was the one that went missing.
+  for (const RadioContact& c : g_radioContacts) {
+    vTaskDelay(pdMS_TO_TICKS(40));
+    appNotifyText('c', String(c.number) + "\t" + c.name);
+  }
+  vTaskDelay(pdMS_TO_TICKS(40));
+  appNotifyText('u', String(g_radioAddress) + "\t" + g_radioName + "\t" + String(g_radioOn && g_radioFound ? 1 : 0));
 }
 
 static String g_radioHeard;      // what came back from the last command, for fault-finding
