@@ -105,7 +105,7 @@ struct PendingFetch {
   bool preexisting;  // was already on the phone before the pager connected
 };
 
-static const char* const FIRMWARE_VERSION = "v2.16";
+static const char* const FIRMWARE_VERSION = "v2.17";
 
 // One write to the phone's control point, carried out by the Bluetooth task.
 struct BleRequest {
@@ -3375,7 +3375,7 @@ static bool g_radioOn = false, g_radioFound = false;
 static uint16_t g_radioAddress = 0;
 static String g_radioLine, g_radioName, g_radioVersion;
 static uint32_t g_radioActiveMs = 0, g_radioLastTxMs = 0;
-static int g_radioRssi = 0;
+static int g_radioRssi = 0, g_radioSnr = 0;
 struct RadioOut {
   String payload;
   uint32_t at;
@@ -3578,6 +3578,7 @@ static void radioSetOn(bool on) {
   ok = radioCommand("AT+NETWORKID=18") && ok;
   ok = radioCommand("AT+PARAMETER=9,7,1,12") && ok;
   ok = radioCommand("AT+ADDRESS=" + String(g_radioAddress)) && ok;
+  radioCommand("AT+CRFOP=22");                             // full transmit power, in case it was ever lowered
   String version;
   if (radioCommand("AT+VER?", &version)) g_radioVersion = version.substring(version.indexOf('=') + 1);
   if (!ok) g_radioNote = "The radio answered but refused a setting.";
@@ -3663,7 +3664,9 @@ static void radioHandle(const String& raw) {
   int length = line.substring(c1 + 1, c2).toInt();
   if (length <= 0 || c2 + 1 + length > (int)line.length()) return;
   String data = line.substring(c2 + 1, c2 + 1 + length);
-  g_radioRssi = line.substring(c2 + 2 + length).toInt();
+  String tail = line.substring(c2 + 2 + length);       // "<RSSI>,<SNR>"
+  g_radioRssi = tail.toInt();
+  g_radioSnr = tail.indexOf(',') > 0 ? tail.substring(tail.indexOf(',') + 1).toInt() : 0;
   String part[7];
   int n = 0, from = 0;
   while (n < 6) {
@@ -3838,7 +3841,7 @@ static void drawRadio() {
     drawRows((int)g_radioInbox.size(), g_radioSel, g_radioTop, radioInboxLabel);
     return;
   }
-  drawHeader("RADIO", g_radioFound && g_radioOn && g_radioRssi ? "last " + String(g_radioRssi) + " dBm" : String("EXIT = back"));
+  drawHeader("RADIO", g_radioFound && g_radioOn && g_radioRssi ? "last " + String(g_radioRssi) + " dBm snr " + String(g_radioSnr) : String("EXIT = back"));
   drawRows(RADIO_ROWS, g_radioSel, 0, radioLabel);
   if (g_radioNote.length()) drawHint(g_radioNote, 98);
   else if (g_radioOn && g_radioFound)
