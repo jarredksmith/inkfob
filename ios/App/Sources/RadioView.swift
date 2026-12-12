@@ -22,11 +22,13 @@ final class RadioStore: ObservableObject {
         var name: String
         var nickname = ""
         var id: Int { number }
-        var shown: String { nickname.isEmpty ? name : nickname }
+        var shown: String { !nickname.isEmpty ? nickname : (!name.isEmpty ? name : "Fob #\(number)") }
     }
 
     @Published var messages: [Message] = [] { didSet { save() } }
     @Published var contacts: [Contact] = [] { didSet { save() } }
+    /// Contacts the user deleted. The pager keeps its own list and would hand them straight back.
+    private var removed: Set<Int> = [] { didSet { save() } }
     @Published var myNumber = 0
     @Published var myName = ""
     @Published var radioOn = false
@@ -41,6 +43,7 @@ final class RadioStore: ObservableObject {
            let saved = try? JSONDecoder().decode([Message].self, from: data) { messages = saved }
         if let data = defaults.data(forKey: "radioContacts"),
            let saved = try? JSONDecoder().decode([Contact].self, from: data) { contacts = saved }
+        removed = Set(defaults.array(forKey: "radioRemoved") as? [Int] ?? [])
         loading = false
     }
 
@@ -49,6 +52,7 @@ final class RadioStore: ObservableObject {
         let defaults = UserDefaults.standard
         defaults.set(try? JSONEncoder().encode(Array(messages.suffix(400))), forKey: "radioMessages")
         defaults.set(try? JSONEncoder().encode(contacts), forKey: "radioContacts")
+        defaults.set(Array(removed), forKey: "radioRemoved")
     }
 
     func name(of number: Int) -> String {
@@ -56,8 +60,12 @@ final class RadioStore: ObservableObject {
         return contacts.first { $0.number == number }?.shown ?? "#\(number)"
     }
 
-    func meet(number: Int, name: String) {
+    func meet(number: Int, name: String, heard: Bool = false) {
         guard number != 0, number != myNumber, !name.isEmpty else { return }
+        if removed.contains(number) {
+            guard heard else { return }          // only a real message brings a deleted contact back
+            removed.remove(number)
+        }
         if let at = contacts.firstIndex(where: { $0.number == number }) {
             if contacts[at].name != name { contacts[at].name = name }
         } else {
@@ -65,9 +73,25 @@ final class RadioStore: ObservableObject {
         }
     }
 
-    func rename(_ number: Int, to nickname: String) {
-        guard let at = contacts.firstIndex(where: { $0.number == number }) else { return }
-        contacts[at].nickname = nickname.trimmingCharacters(in: .whitespaces)
+    /// Add a pager by its number, or change the name an existing one is saved under.
+    /// Returns nil on success, or a sentence saying what is wrong.
+    @discardableResult
+    func saveContact(number: Int, nickname: String) -> String? {
+        let nickname = nickname.trimmingCharacters(in: .whitespaces)
+        guard (1...65535).contains(number) else { return "A fob number is between 1 and 65535." }
+        guard number != myNumber else { return "That is this pager's own number." }
+        removed.remove(number)
+        if let at = contacts.firstIndex(where: { $0.number == number }) {
+            contacts[at].nickname = nickname
+        } else {
+            contacts.append(Contact(number: number, name: "", nickname: nickname))
+        }
+        return nil
+    }
+
+    func delete(_ number: Int) {
+        contacts.removeAll { $0.number == number }
+        removed.insert(number)
     }
 
     func thread(_ number: Int) -> [Message] { messages.filter { $0.thread == number } }
@@ -77,7 +101,7 @@ final class RadioStore: ObservableObject {
         let parts = body.split(separator: "\t", maxSplits: 4, omittingEmptySubsequences: false).map(String.init)
         guard parts.count == 5, let from = Int(parts[0]), let to = Int(parts[2]) else { return }
         radioOn = true
-        meet(number: from, name: parts[1])
+        meet(number: from, name: parts[1], heard: true)
         let thread = to == 0 ? 0 : from
         messages.append(Message(thread: thread, mine: false, fromName: name(of: from), text: parts[4], rssi: Int(parts[3])))
         if openThread != thread || UIApplication.shared.applicationState != .active {
@@ -133,8 +157,7 @@ final class RadioStore: ObservableObject {
 struct RadioView: View {
     @EnvironmentObject var link: PagerLink
     @EnvironmentObject var radio: RadioStore
-    @State private var renaming: RadioStore.Contact?
-    @State private var newName = ""
+    @State private var editing: ContactDraft?
 
     var body: some View {
         NavigationStack {
@@ -154,14 +177,23 @@ struct RadioView: View {
                     ForEach(radio.contacts) { contact in
                         row(number: contact.number, title: contact.shown, detail: "#\(contact.number)")
                             .swipeActions {
-                                Button("Rename") { newName = contact.shown; renaming = contact }.tint(.blue)
+                                Button("Delete", role: .destructive) { radio.delete(contact.number) }
+                                Button("Edit") {
+                                    editing = ContactDraft(number: String(contact.number), nickname: contact.nickname,
+                                                           heardAs: contact.name, isNew: false)
+                                }.tint(.blue)
                             }
+                    }
+                    Button {
+                        editing = ContactDraft(number: "", nickname: "", heardAs: "", isNew: true)
+                    } label: {
+                        Label("Add a contact", systemImage: "person.badge.plus")
                     }
                 }
                 Section {
                     EmptyView()
                 } footer: {
-                    Text("Other pagers appear here once this one has heard them. Messages travel pager to pager by radio, with no phone signal or internet, up to 140 characters each. A private message is only shown on the pager it is for, but it is not encrypted. If the other pager is off, your pager sends the message again when that pager comes back on, for up to 12 hours.")
+                    Text("Other pagers appear here once this one has heard them, or add one yourself by its fob number, shown as \"My number\" on that fob's Radio screen. Names you give are saved on this phone only. Messages travel pager to pager by radio, with no phone signal or internet, up to 140 characters each. A private message is only shown on the pager it is for, but it is not encrypted. If the other pager is off, your pager sends the message again when that pager comes back on, for up to 12 hours.")
                 }
             }
             .navigationTitle("Radio")
@@ -170,10 +202,18 @@ struct RadioView: View {
                 UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
             }
             .onChange(of: link.state) { _, _ in link.requestRadio() }
-            .alert("Rename", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
-                TextField("Name", text: $newName)
-                Button("Save") { if let who = renaming { radio.rename(who.number, to: newName) }; renaming = nil }
-                Button("Cancel", role: .cancel) { renaming = nil }
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        editing = ContactDraft(number: "", nickname: "", heardAs: "", isNew: true)
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .accessibilityLabel("Add a contact")
+                }
+            }
+            .sheet(item: $editing) { draft in
+                ContactEditor(draft: draft)
             }
         }
     }
@@ -196,6 +236,70 @@ struct RadioView: View {
                 }
             }
         }
+    }
+}
+
+struct ContactDraft: Identifiable {
+    let id = UUID()
+    var number: String
+    var nickname: String
+    var heardAs: String
+    var isNew: Bool
+}
+
+/// Add a pager by number, or change the name one is saved under.
+struct ContactEditor: View {
+    @EnvironmentObject var radio: RadioStore
+    @Environment(\.dismiss) private var dismiss
+    @State var draft: ContactDraft
+    @State private var problem: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("Name or nickname", text: $draft.nickname)
+                        .textInputAutocapitalization(.words)
+                    if draft.isNew {
+                        TextField("Fob number", text: $draft.number)
+                            .keyboardType(.numberPad)
+                    } else {
+                        LabeledContent("Fob number", value: "#\(draft.number)")
+                        if !draft.heardAs.isEmpty {
+                            LabeledContent("Calls itself", value: draft.heardAs)
+                        }
+                    }
+                } footer: {
+                    if let problem {
+                        Text(problem).foregroundStyle(.red)
+                    } else if draft.isNew {
+                        Text("The number is shown as \"My number\" at the bottom of that fob's Radio screen.")
+                    } else {
+                        Text("Leave the name empty to go back to what the fob calls itself.")
+                    }
+                }
+            }
+            .navigationTitle(draft.isNew ? "New contact" : "Edit contact")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        guard let number = Int(draft.number.trimmingCharacters(in: .whitespaces)) else {
+                            problem = "Enter the fob's number."
+                            return
+                        }
+                        if draft.isNew && draft.nickname.trimmingCharacters(in: .whitespaces).isEmpty {
+                            problem = "Give the contact a name."
+                            return
+                        }
+                        problem = radio.saveContact(number: number, nickname: draft.nickname)
+                        if problem == nil { dismiss() }
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium])
     }
 }
 
