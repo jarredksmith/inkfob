@@ -21,6 +21,7 @@
 #include <Arduino.h>
 #include <Adafruit_GFX.h>
 #include <Fonts/FreeSans9pt7b.h>
+#include <Fonts/FreeSansBold18pt7b.h>
 #include <Fonts/FreeSansBold24pt7b.h>
 #include <Fonts/FreeSansBold9pt7b.h>
 #include <NimBLEDevice.h>
@@ -105,7 +106,7 @@ struct PendingFetch {
   bool preexisting;  // was already on the phone before the pager connected
 };
 
-static const char* const FIRMWARE_VERSION = "v2.17";
+static const char* const FIRMWARE_VERSION = "v2.18";
 
 // One write to the phone's control point, carried out by the Bluetooth task.
 struct BleRequest {
@@ -214,7 +215,9 @@ enum Screen {
   SCREEN_TODO,
   SCREEN_GROUP,
   SCREEN_WRITE,
-  SCREEN_RADIO
+  SCREEN_RADIO,
+  SCREEN_CLOCKSET,
+  SCREEN_LINKHELP
 };
 static Screen g_screen = SCREEN_HOME;
 
@@ -1547,16 +1550,28 @@ static void serviceInfo() {
 
 // ---------------------------------------------------------------- drawing
 
-static void drawHeader(const String& left, const String& right) {
-  g_canvas.fillRect(0, 0, EPD_WIDTH, HEADER_H, 1);
+// UI-KIT-HEADER-BEGIN
+// The bar across the top of every screen: a widely spaced title on the left,
+// a quiet status on the right, and a hairline underneath.
+static void drawHeader(const String& leftIn, const String& rightIn) {
+  String left = leftIn, right = rightIn;
+  bool spaced = (int)left.length() <= 18;                      // long titles keep normal spacing so they fit
+  int pitch = spaced ? 8 : 6;
+  if ((int)left.length() * pitch > EPD_WIDTH - 12) left = left.substring(0, (EPD_WIDTH - 12) / pitch);
+  int room = (EPD_WIDTH - 12 - (int)left.length() * pitch) / 6 - 2;   // characters left over for the status
+  if ((int)right.length() > room) right = room > 3 ? right.substring(0, room) : String("");
   g_canvas.setFont(nullptr);
   g_canvas.setTextSize(1);
-  g_canvas.setTextColor(0);
-  g_canvas.setCursor(4, 3);
-  g_canvas.print(left);
-  g_canvas.setCursor(EPD_WIDTH - 4 - (int)right.length() * 6, 3);
+  g_canvas.setTextColor(1);
+  for (int i = 0; i < (int)left.length(); i++) {
+    g_canvas.setCursor(6 + i * pitch, 3);
+    g_canvas.print(left[i]);
+  }
+  g_canvas.setCursor(EPD_WIDTH - 5 - (int)right.length() * 6, 3);
   g_canvas.print(right);
+  g_canvas.drawFastHLine(0, HEADER_H - 1, EPD_WIDTH, 1);
 }
+// UI-KIT-HEADER-END
 
 static String linkStatus() {
   if (g_ancsReady) return "iPhone";
@@ -1569,6 +1584,8 @@ static void drawCentered(const String& text, int baseline) {
   g_canvas.setCursor((EPD_WIDTH - textWidth(text)) / 2, baseline);
   g_canvas.print(text);
 }
+
+static void drawSmallCentered(const String& original, int top);
 
 static void drawList() {
   int unread = unreadCount();
@@ -1590,10 +1607,9 @@ static void drawList() {
       g_canvas.setFont(&FreeSans9pt7b);
       drawCentered("Tap Pair on the iPhone", 78);
     } else {
-      drawCentered("Waiting for iPhone", 44);
-      g_canvas.setFont(&FreeSans9pt7b);
-      drawCentered("Settings > Bluetooth", 72);
-      drawCentered("then tap \"Pager\"", 94);
+      drawCentered("No phone connected", 50);
+      drawSmallCentered("Notifications come from an iPhone.", 66);
+      drawSmallCentered("To link one: Settings > Phone", 80);
     }
     return;
   }
@@ -1698,7 +1714,7 @@ static String unreadText() {
 static void drawFace(const String& clock, const String& ampm, const String& date,
                      const String& shortDate) {
   String unread = unreadText();
-  String link = g_ancsReady ? String("") : linkStatus();
+  String link = (g_ancsReady || !g_connected) ? String("") : linkStatus();   // nothing to say when used without a phone
   g_canvas.setTextColor(1);
 
   if (g_face == 1 || g_face == 4) {
@@ -1956,11 +1972,14 @@ static void drawExpeditionHome() {
   } else {
     g_canvas.setFont(&FreeSansBold9pt7b);
     drawCentered("Clock not set", 58);
-    drawSmallCentered("Connect to the phone once to set it", 72);
+    drawSmallCentered("Set it in Settings > Set clock", 72);
   }
   drawSmallCentered("Sleeps after 1 minute. Any button wakes it.", 96);
   drawSmallCentered("MENU for tools, waypoints and the library", 108);
 }
+
+static String offlineBadge();
+static String offlineSummary();
 
 static void drawHome() {
   if (g_expedition) { drawExpeditionHome(); return; }
@@ -1979,14 +1998,17 @@ static void drawHome() {
     drawFace(clock, faceNow.hour < 12 ? "AM" : "PM", shortDate, shortDate);
     return;
   }
-  String right = linkStatus();
+  // A phone is optional. The pairing steps only take over the screen while a
+  // phone is actually in the middle of linking; otherwise this is a clock.
+  bool offline = !g_connected && !g_ancsReady;
+  String right = offline ? offlineBadge() : linkStatus();
   if (g_ancsReady && g_phoneBattery >= 0) right = "iPhone " + String(g_phoneBattery) + "%";
-  drawHeader("PAGER", right);
+  drawHeader("INKFOB", right);
   g_canvas.setTextColor(1);
 
   ClockNow now;
   bool haveTime = clockNow(now);
-  if (!haveTime && !g_ancsReady) {
+  if (!haveTime && g_connected && !g_ancsReady) {
     drawLinkHelp();
     return;
   }
@@ -2026,9 +2048,12 @@ static void drawHome() {
     summary = String(unread) + (unread == 1 ? " new notification" : " new notifications");
   } else if (!g_notes.empty()) {
     summary = String((int)g_notes.size()) + " notifications, none new";
+  } else if (offline) {
+    summary = offlineSummary();                       // radio news, or a pointer to the menu
   } else {
     summary = "No notifications";
   }
+  if (!haveTime) date = "Set the clock in Settings";
   // Up to three small lines: weather and the next event from the phone app
   // when it has sent them, then the notification count, then what is playing.
   String lines[4];
@@ -2147,30 +2172,178 @@ static void drawMedia() {
 }
 
 // A scrolling list in the small font, shared by the main menu and the library.
-static const int MENU_ROW_H = 12;
-static const int MENU_ROWS = 9;
+// UI-KIT-ROWS-BEGIN
+// Every menu is drawn the same way: five roomy rows in the larger font, the
+// chosen one as a rounded black bar, and a thin scroll marker on the right
+// when there is more above or below.
+static const int MENU_ROW_H = 21;
+static const int MENU_ROWS = 5;
 
-static void keepVisible(int sel, int& top) {
+static void keepVisible(int sel, int& top, int rows = MENU_ROWS) {
   if (sel < top) top = sel;
-  if (sel >= top + MENU_ROWS) top = sel - MENU_ROWS + 1;
+  if (sel >= top + rows) top = sel - rows + 1;
   if (top < 0) top = 0;
 }
 
-static void drawRows(int count, int sel, int top, String (*label)(int)) {
-  g_canvas.setFont(nullptr);
-  g_canvas.setTextSize(1);
-  for (int row = 0; row < MENU_ROWS; row++) {
+// Small pictures for the main menu, each drawn in a 14 x 14 box.
+enum MenuIcon : uint8_t { ICON_NONE, ICON_RADIO, ICON_BELL, ICON_SUN, ICON_CHECK, ICON_BOOK, ICON_PHONE, ICON_GRID, ICON_MOON, ICON_GEAR };
+
+static void drawIcon(uint8_t icon, int x, int y, uint16_t c) {
+  uint16_t bg = c ? 0 : 1;
+  switch (icon) {
+    case ICON_RADIO:                                   // a mast with waves either side
+      g_canvas.drawFastVLine(x + 7, y + 5, 9, c);
+      g_canvas.fillCircle(x + 7, y + 4, 1, c);
+      g_canvas.drawCircleHelper(x + 7, y + 4, 4, 1 | 8, c);
+      g_canvas.drawCircleHelper(x + 7, y + 4, 4, 2 | 4, c);
+      g_canvas.fillRect(x + 5, y, 5, 3, bg);           // open the rings at the top and bottom
+      g_canvas.fillRect(x + 5, y + 7, 5, 3, bg);
+      g_canvas.drawFastVLine(x + 7, y + 5, 9, c);
+      g_canvas.drawFastHLine(x + 4, y + 13, 7, c);
+      break;
+    case ICON_BELL:
+      g_canvas.fillRoundRect(x + 3, y + 2, 8, 9, 3, c);
+      g_canvas.fillRect(x + 1, y + 9, 12, 2, c);
+      g_canvas.fillRect(x + 6, y, 2, 2, c);
+      g_canvas.fillRect(x + 5, y + 12, 4, 2, c);
+      break;
+    case ICON_SUN:
+      g_canvas.fillCircle(x + 7, y + 7, 3, c);
+      g_canvas.drawFastVLine(x + 7, y, 2, c); g_canvas.drawFastVLine(x + 7, y + 13, 2, c);
+      g_canvas.drawFastHLine(x, y + 7, 2, c); g_canvas.drawFastHLine(x + 13, y + 7, 2, c);
+      g_canvas.drawPixel(x + 2, y + 2, c); g_canvas.drawPixel(x + 12, y + 2, c);
+      g_canvas.drawPixel(x + 2, y + 12, c); g_canvas.drawPixel(x + 12, y + 12, c);
+      break;
+    case ICON_CHECK:
+      g_canvas.drawRoundRect(x + 1, y + 1, 13, 13, 3, c);
+      g_canvas.drawLine(x + 4, y + 7, x + 6, y + 10, c); g_canvas.drawLine(x + 6, y + 10, x + 10, y + 4, c);
+      g_canvas.drawLine(x + 4, y + 8, x + 6, y + 11, c); g_canvas.drawLine(x + 6, y + 11, x + 10, y + 5, c);
+      break;
+    case ICON_BOOK:
+      g_canvas.drawRoundRect(x, y + 2, 15, 11, 2, c);
+      g_canvas.drawFastVLine(x + 7, y + 2, 11, c);
+      g_canvas.drawFastHLine(x + 2, y + 5, 4, c); g_canvas.drawFastHLine(x + 2, y + 8, 4, c);
+      g_canvas.drawFastHLine(x + 9, y + 5, 4, c); g_canvas.drawFastHLine(x + 9, y + 8, 4, c);
+      break;
+    case ICON_PHONE:
+      g_canvas.drawRoundRect(x + 3, y, 9, 15, 2, c);
+      g_canvas.drawFastHLine(x + 6, y + 12, 3, c);
+      break;
+    case ICON_GRID:
+      for (int i = 0; i < 4; i++) g_canvas.fillRoundRect(x + 1 + (i % 2) * 7, y + 1 + (i / 2) * 7, 6, 6, 1, c);
+      break;
+    case ICON_MOON:
+      g_canvas.fillCircle(x + 7, y + 7, 6, c);
+      g_canvas.fillCircle(x + 10, y + 5, 5, bg);
+      break;
+    case ICON_GEAR:
+      g_canvas.fillCircle(x + 7, y + 7, 5, c);
+      g_canvas.fillRect(x + 6, y, 3, 15, c); g_canvas.fillRect(x, y + 6, 15, 3, c);
+      g_canvas.fillRect(x + 2, y + 2, 2, 2, c); g_canvas.fillRect(x + 11, y + 2, 2, 2, c);
+      g_canvas.fillRect(x + 2, y + 11, 2, 2, c); g_canvas.fillRect(x + 11, y + 11, 2, 2, c);
+      g_canvas.fillCircle(x + 7, y + 7, 2, bg);
+      break;
+    default: break;
+  }
+}
+
+// A label can carry three extras, which are drawn on the right of its row:
+//   "Reading  >"            a chevron, for a row that opens another menu
+//   "Inbox (3 new)"         a count in a small pill; other "(...)" endings become small grey-style text
+//   "Sleep after: 5 min"    with values on, the part after the colon is the setting's value
+static void drawRows(int count, int sel, int top, String (*label)(int), int rows = MENU_ROWS,
+                     const uint8_t* icons = nullptr, bool values = false) {
+  bool scroll = count > rows;
+  for (int row = 0; row < rows; row++) {
     int idx = top + row;
     if (idx >= count) break;
-    int y = HEADER_H + row * MENU_ROW_H;
+    int y = HEADER_H + 1 + row * MENU_ROW_H;
     bool selected = (idx == sel);
-    if (selected) g_canvas.fillRect(0, y, EPD_WIDTH, MENU_ROW_H, 1);
-    g_canvas.setTextColor(selected ? 0 : 1);
-    g_canvas.setCursor(6, y + 2);
-    g_canvas.print(label(idx).substring(0, 39));
+    uint16_t fg = selected ? 0 : 1;
+    if (selected) g_canvas.fillRoundRect(3, y, EPD_WIDTH - 6 - (scroll ? 4 : 0), MENU_ROW_H - 1, 6, 1);
+
+    String text = label(idx), value, note;
+    bool chevron = false, pill = false;
+    text.trim();
+    if (text.endsWith(">") && text.length() > 2 && text[text.length() - 2] == ' ') {
+      chevron = true;
+      text.remove(text.length() - 1);
+      text.trim();
+    }
+    int open = text.lastIndexOf(" (");
+    if (text.endsWith(")") && open > 0) {
+      note = text.substring(open + 2, text.length() - 1);
+      text = text.substring(0, open);
+      text.trim();
+      String digits = note;
+      if (digits.endsWith(" new")) digits.remove(digits.length() - 4);
+      else if (digits.endsWith(" left")) digits.remove(digits.length() - 5);
+      bool numeric = digits.length() > 0 && digits != note;
+      for (size_t k = 0; k < digits.length(); k++) if (!isDigit(digits[k])) numeric = false;
+      if (numeric) { note = digits; pill = true; }
+    }
+    if (values) {
+      int colon = text.indexOf(": ");
+      if (colon > 0) {
+        value = text.substring(colon + 2);
+        text = text.substring(0, colon);
+        value.trim();
+      }
+    }
+
+    int right = EPD_WIDTH - 10 - (scroll ? 4 : 0);    // everything on the right is laid out leftwards from here
+    g_canvas.setFont(nullptr);
+    g_canvas.setTextSize(1);
+    if (chevron) {
+      for (int k = 0; k < 2; k++) {
+        g_canvas.drawLine(right - 4 - k, y + 6, right - k, y + 10, fg);
+        g_canvas.drawLine(right - k, y + 10, right - 4 - k, y + 14, fg);
+      }
+      right -= 11;
+    }
+    if (note.length()) {
+      if (note.length() > 14) note = note.substring(0, 14);
+      int w = (int)note.length() * 6;
+      if (pill) {
+        w += 9;
+        g_canvas.fillRoundRect(right - w, y + 4, w, 12, 6, fg);
+        g_canvas.setTextColor(selected ? 1 : 0);
+        g_canvas.setCursor(right - w + 5, y + 6);
+      } else {
+        g_canvas.setTextColor(fg);
+        g_canvas.setCursor(right - w, y + 7);
+      }
+      g_canvas.print(note);
+      right -= w + 7;
+    }
+    if (value.length()) {
+      if (value.length() > 18) value = value.substring(0, 17) + ".";
+      int w = (int)value.length() * 6;
+      g_canvas.setTextColor(fg);
+      g_canvas.setCursor(right - w, y + 7);
+      g_canvas.print(value);
+      right -= w + 8;
+    }
+
+    int x = 12;
+    if (icons) {
+      drawIcon(icons[idx], 10, y + 3, fg);
+      x = 32;
+    }
+    g_canvas.setFont(&FreeSans9pt7b);
+    g_canvas.setTextColor(fg);
+    g_canvas.setCursor(x, y + 15);
+    g_canvas.print(fitText(text, right - x));
   }
+  if (scroll) {                                        // where this page sits in the whole list
+    int area = rows * MENU_ROW_H - 4, bar = max(10, area * rows / count);
+    int at = HEADER_H + 3 + (area - bar) * top / max(1, count - rows);
+    g_canvas.fillRoundRect(EPD_WIDTH - 4, at, 3, bar, 1, 1);
+  }
+  g_canvas.setFont(nullptr);
   g_canvas.setTextColor(1);
 }
+// UI-KIT-ROWS-END
 
 static const int MAIN_MENU_COUNT = 9;
 
@@ -2191,7 +2364,7 @@ static String mainMenuLabel(int i) {
     case 5: return "Phone  >";
     case 6: return "Tools  >";
     case 7: return "Sleep now";
-    default: return "Settings";
+    default: return "Settings  >";
   }
 }
 
@@ -2204,14 +2377,24 @@ static String groupLabel(int i) {
   return NAMES[g_group][i];
 }
 
+// The corner of a menu shows the time once the clock is set, like a status bar.
+static String menuCorner(const char* fallback) {
+  String t = clockText();
+  return t.length() ? t : String(fallback);
+}
+
 static void drawGroup() {
-  drawHeader(g_group == 0 ? "READING" : "PHONE", "EXIT = back");
+  drawHeader(g_group == 0 ? "READING" : "PHONE", menuCorner("EXIT = back"));
   drawRows(GROUP_COUNTS[g_group], g_groupSel[g_group], 0, groupLabel);
 }
 
 static void drawMainMenu() {
-  drawHeader("MENU", "EXIT = home");
-  drawRows(MAIN_MENU_COUNT, g_menuSel, 0, mainMenuLabel);
+  static const uint8_t ICONS[MAIN_MENU_COUNT] = {ICON_RADIO, ICON_BELL, ICON_SUN, ICON_CHECK, ICON_BOOK,
+                                                 ICON_PHONE, ICON_GRID, ICON_MOON, ICON_GEAR};
+  static int top = 0;
+  drawHeader("MENU", menuCorner("EXIT = home"));
+  keepVisible(g_menuSel, top);
+  drawRows(MAIN_MENU_COUNT, g_menuSel, top, mainMenuLabel, MENU_ROWS, ICONS);
 }
 
 static bool hasBookmark() { return g_markItem >= 0 && g_markItem < Library::itemCount(); }
@@ -2420,15 +2603,22 @@ static void drawDetail() {
   }
 }
 
-static const int SETTINGS_COUNT = 17;
+static const int SETTINGS_COUNT = 19;
+// The order the rows are shown in. The numbers are each setting's fixed id.
+static const uint8_t SETTINGS_ORDER[SETTINGS_COUNT] = {17, 18, 7, 0, 4, 5, 6, 8, 9, 10, 12, 13, 11, 1, 3, 2, 14, 15, 16};
 
 static String minutesLabel(int minutes) {
   if (minutes >= 60) return String(minutes / 60) + (minutes == 60 ? " hour" : " hours");
   return String(minutes) + " min";
 }
 
-static String settingsLabel(int i) {
+static String settingsLabelById(int i) {
   switch (i) {
+    case 17: {
+      String t = clockText();
+      return String("Set clock: ") + (t.length() ? t : String("Not set"));
+    }
+    case 18: return String("Phone: ") + (g_ancsReady ? "Connected" : g_connected ? "Linking" : "Not connected");
     case 0: return String("Text size: ") + (g_smallText ? "Small" : "Large");
     case 1: return String("Flip screen: ") + (g_flip ? "On" : "Off");
     case 2: return String("Fast refresh: ") + (g_fastRefresh ? "On" : "Off");
@@ -2439,14 +2629,13 @@ static String settingsLabel(int i) {
     }
     case 5: {
       int minutes = CHECK_MINUTES[g_checkChoice];
-      return String("Asleep, check phone: ") +
-             (minutes ? "every " + minutesLabel(minutes) : String("Off"));
+      return String("Check phone asleep: ") + (minutes ? minutesLabel(minutes) : String("Off"));
     }
     case 6: return String("Sleep screen: ") + (g_sleepFace ? "My card" : "Status");
     case 7: return String("Home face: ") + FACE_NAMES[g_face];
     case 8: {
       int seconds = POPUP_SECONDS[g_popupChoice];
-      if (!seconds) return String("Alerts stay: until dismissed");
+      if (!seconds) return String("Alerts stay: Until dismissed");
       return String("Alerts stay: ") + (seconds < 60 ? String(seconds) + " sec" : minutesLabel(seconds / 60));
     }
     case 9: return String("Controls: ") + (g_twoButton ? "Two buttons" : "Wheel");
@@ -2454,16 +2643,18 @@ static String settingsLabel(int i) {
     case 11: return String("Expedition mode: ") + (g_expedition ? "On" : "Off");
     case 12: return String("Up opens: ") + SHORTCUT_NAMES[g_upApp];
     case 13: return String("Down opens: ") + SHORTCUT_NAMES[g_downApp];
-    case 14: return "Status";
-    case 15: return "Clear list";
+    case 14: return "Status  >";
+    case 15: return "Clear notifications";
     default: return "Forget phone";
   }
 }
 
+static String settingsLabel(int i) { return settingsLabelById(SETTINGS_ORDER[i]); }
+
 static void drawSettings() {
-  drawHeader("SETTINGS", "EXIT = back");
+  drawHeader("SETTINGS", menuCorner("EXIT = back"));
   keepVisible(g_settingsSel, g_settingsTop);
-  drawRows(SETTINGS_COUNT, g_settingsSel, g_settingsTop, settingsLabel);
+  drawRows(SETTINGS_COUNT, g_settingsSel, g_settingsTop, settingsLabel, MENU_ROWS, nullptr, true);
 }
 
 // A plain-language readout of what the pager thinks is going on, so problems
@@ -3798,15 +3989,15 @@ static String radioLabel(int i) {
   switch (i) {
     case 0: return "Send a ping";
     case 1: return "Write a message";
-    case 2: return "To: " + radioNameOf(g_radioTo) + (g_radioContacts.empty() ? "" : "  (press to change)");
+    case 2: return "To: " + radioNameOf(g_radioTo);
     case 3: return g_radioUnread ? "Inbox (" + String(g_radioUnread) + " new)" : "Inbox (" + String((int)g_radioInbox.size()) + ")";
     case 4:
       if (!g_radioOn) return "Radio: Off";
-      return g_radioFound ? "Radio: On  (I am " + g_radioName + ")" : String("Radio: not found - try again");
+      return g_radioFound ? "Radio: On, I am " + g_radioName : String("Radio: Not found, try again");
     default: {
-      if (g_radioSent.empty()) return "Nothing sent yet";
+      if (g_radioSent.empty()) return "Last sent: Nothing yet";
       String seen = radioSeenText(g_radioSent[0]);
-      return seen.length() ? "Seen by " + seen : String("Sent, no one has answered yet");
+      return seen.length() ? "Seen by: " + seen : String("Last sent: No answer yet");
     }
   }
 }
@@ -3814,6 +4005,15 @@ static String radioLabel(int i) {
 static String radioInboxLabel(int i) {
   const RadioMessage& m = g_radioInbox[i];
   return (m.toNumber ? "> " : "") + m.from + ": " + m.text;
+}
+
+// What the home screen says in place of phone news when no phone is in use.
+static String offlineBadge() { return g_radioOn && g_radioFound ? String("radio on") : String(""); }
+
+static String offlineSummary() {
+  if (g_radioUnread) return String(g_radioUnread) + (g_radioUnread == 1 ? " new radio message" : " new radio messages");
+  if (g_radioOn && g_radioFound) return "Radio on.  I am " + g_radioName;
+  return "Press MENU for everything";
 }
 
 static void drawRadio() {
@@ -3842,13 +4042,15 @@ static void drawRadio() {
     return;
   }
   drawHeader("RADIO", g_radioFound && g_radioOn && g_radioRssi ? "last " + String(g_radioRssi) + " dBm snr " + String(g_radioSnr) : String("EXIT = back"));
-  drawRows(RADIO_ROWS, g_radioSel, 0, radioLabel);
-  if (g_radioNote.length()) drawHint(g_radioNote, 98);
+  static int top = 0;
+  keepVisible(g_radioSel, top, 4);
+  drawRows(RADIO_ROWS, g_radioSel, top, radioLabel, 4, nullptr, true);
+  if (g_radioNote.length()) drawHint(g_radioNote, 102);
   else if (g_radioOn && g_radioFound)
     drawHint("sent " + String(g_radioTxCount) + " ok " + String(g_radioOkCount) + (g_radioLastErr.length() ? " " + g_radioLastErr : String("")) +
-             "  heard " + String(g_radioRxCount) + " junk " + String(g_radioJunkCount), 98);
+             "  heard " + String(g_radioRxCount) + " junk " + String(g_radioJunkCount), 102);
   if (g_radioFound) drawHint("My number " + String(g_radioAddress) + "   " +
-                             (g_radioJunkSample.length() ? "junk: " + g_radioJunkSample : g_radioVersion.substring(0, 16)), 110);
+                             (g_radioJunkSample.length() ? "junk: " + g_radioJunkSample : g_radioVersion.substring(0, 16)), 112);
 }
 
 static void writeOpen();
@@ -4417,14 +4619,16 @@ static void drawKnots() {
 }
 
 static void drawTools() {
-  drawHeader("TOOLS", "EXIT = back");
+  drawHeader("TOOLS", menuCorner("EXIT = back"));
   keepVisible(g_toolsSel, g_toolsTop);
   drawRows(TOOLS_COUNT, g_toolsSel, g_toolsTop, toolsLabel);
 }
 
 static void drawGames() {
-  drawHeader("GAMES", "EXIT = back");
-  drawRows(GAMES_COUNT, g_gamesSel, 0, gamesLabel);
+  drawHeader("GAMES", menuCorner("EXIT = back"));
+  static int top = 0;
+  keepVisible(g_gamesSel, top);
+  drawRows(GAMES_COUNT, g_gamesSel, top, gamesLabel);
 }
 
 static int pomoRemaining() {
@@ -5431,6 +5635,104 @@ static void serviceTools() {
   }
 }
 
+// ---- Setting the clock by hand, for use without a phone -------------------
+static int g_csVal[5] = {12, 0, 1, 1, 2027};          // hour (0-23), minute, month, day, year
+static int g_csField = 0;
+
+static int daysInMonth(int month, int year) {
+  static const int DAYS[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  if (month == 2 && (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0))) return 29;
+  return DAYS[month - 1];
+}
+
+static void openClockSet() {
+  if (g_timeKnown) {                                  // start from whatever the clock says now
+    int64_t t = g_timeBase + (uint32_t)(millis() - g_timeBaseMs) / 1000;
+    int secs = (int)(t % 86400);
+    civilFromDays(t / 86400, g_csVal[4], g_csVal[2], g_csVal[3]);
+    g_csVal[0] = secs / 3600;
+    g_csVal[1] = (secs % 3600) / 60;
+  }
+  g_csField = 0;
+  g_screen = SCREEN_CLOCKSET;
+}
+
+static void clockSetSave() {
+  g_csVal[3] = min(g_csVal[3], daysInMonth(g_csVal[2], g_csVal[4]));
+  g_timeBase = daysFromCivil(g_csVal[4], g_csVal[2], g_csVal[3]) * 86400LL + g_csVal[0] * 3600 + g_csVal[1] * 60;
+  g_timeBaseMs = millis();
+  g_timeKnown = true;
+  g_homeMinute = -1;
+}
+
+static void clockSetPress(int pin) {
+  static const int LOW_END[5] = {0, 0, 1, 1, 2025}, HIGH_END[5] = {23, 59, 12, 31, 2099};
+  if (pin == PIN_UP || pin == PIN_DOWN) {
+    int& v = g_csVal[g_csField];
+    int high = g_csField == 3 ? daysInMonth(g_csVal[2], g_csVal[4]) : HIGH_END[g_csField];
+    v += (pin == PIN_UP) ? 1 : -1;
+    if (v > high) v = LOW_END[g_csField];
+    if (v < LOW_END[g_csField]) v = high;
+  } else if (pin == PIN_CLICK) {
+    if (++g_csField > 4) {                            // past the last part: keep it
+      clockSetSave();
+      g_screen = SCREEN_SETTINGS;
+    }
+  } else if (pin == PIN_MENU) {                       // MENU keeps it from any part
+    clockSetSave();
+    g_screen = SCREEN_SETTINGS;
+  } else {
+    g_screen = SCREEN_SETTINGS;                       // EXIT leaves the clock as it was
+  }
+}
+
+// Prints the parts side by side, centred, with a bar under the one being changed.
+static void drawParts(const String* parts, int count, int active, int baseline) {
+  g_canvas.setCursor(0, -200);                          // a dry run off the screen measures the whole line, spaces included
+  for (int i = 0; i < count; i++) g_canvas.print(parts[i]);
+  int x = (EPD_WIDTH - g_canvas.getCursorX()) / 2;
+  for (int i = 0; i < count; i++) {
+    g_canvas.setCursor(x, baseline);
+    g_canvas.print(parts[i]);
+    int next = g_canvas.getCursorX();
+    if (i == active) g_canvas.fillRoundRect(x, baseline + 4, max(6, next - x - 2), 3, 1, 1);
+    x = next;
+  }
+}
+
+static void drawClockSet() {
+  static const char* const MONTHS[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+  drawHeader("SET CLOCK", "EXIT = cancel");
+  g_canvas.setTextColor(1);
+  int hour12 = g_csVal[0] % 12;
+  if (hour12 == 0) hour12 = 12;
+  String timeParts[4] = {String(hour12), ":", (g_csVal[1] < 10 ? "0" : "") + String(g_csVal[1]), g_csVal[0] < 12 ? " AM" : " PM"};
+  g_canvas.setFont(&FreeSansBold18pt7b);
+  drawParts(timeParts, 4, g_csField == 0 ? 0 : g_csField == 1 ? 2 : -1, 52);
+  String dateParts[5] = {MONTHS[g_csVal[2] - 1], " ", String(min(g_csVal[3], daysInMonth(g_csVal[2], g_csVal[4]))), ",  ", String(g_csVal[4])};
+  g_canvas.setFont(&FreeSans9pt7b);
+  drawParts(dateParts, 5, g_csField == 2 ? 0 : g_csField == 3 ? 2 : g_csField == 4 ? 4 : -1, 82);
+  g_canvas.setFont(nullptr);
+  static const char* const NAMES[5] = {"hour", "minute", "month", "day", "year"};
+  drawSmallCentered(String("Up and down change the ") + NAMES[g_csField] + ".", 98);
+  drawSmallCentered(g_csField < 4 ? "Press for the next part.  MENU = done" : "Press to finish.", 110);
+}
+
+// ---- Linking a phone: optional, and reached from Settings ------------------
+static void drawLinkScreen() {
+  drawHeader("PHONE", linkStatus());
+  g_canvas.setTextColor(1);
+  if (g_ancsReady) {
+    g_canvas.setFont(&FreeSansBold9pt7b);
+    drawCentered("iPhone connected", 52);
+    drawSmallCentered(g_phoneBattery >= 0 ? "Phone battery " + String(g_phoneBattery) + "%" : String("Notifications will show up here."), 68);
+    drawSmallCentered("To unlink: Settings > Forget phone", 108);
+    return;
+  }
+  drawLinkHelp();
+  drawSmallCentered("A phone is optional. Everything else works without.", 104);
+}
+
 static void render() {
   g_canvas.fillScreen(0);
   switch (g_screen) {
@@ -5473,6 +5775,8 @@ static void render() {
     case SCREEN_MINES: drawMines(); break;
     case SCREEN_SNAKE: drawSnake(); break;
     case SCREEN_2048: draw2048(); break;
+    case SCREEN_CLOCKSET: drawClockSet(); break;
+    case SCREEN_LINKHELP: drawLinkScreen(); break;
     default: drawList(); break;
   }
   // A ticking timer would otherwise flash every half minute.
@@ -5634,8 +5938,16 @@ static void setExpedition(bool on) {
   if (g_screen == SCREEN_HOME) markDirty(0);
 }
 
+static void openClockSet();
+
 static void onSettingsSelect() {
-  switch (g_settingsSel) {
+  switch (SETTINGS_ORDER[g_settingsSel]) {
+    case 17:
+      openClockSet();
+      break;
+    case 18:
+      g_screen = SCREEN_LINKHELP;
+      break;
     case 0:
       g_smallText = !g_smallText;
       g_prefs.putBool("small", g_smallText);
@@ -6023,6 +6335,10 @@ static void onPress(int pin) {
       if (g_noteFile) g_noteFile.close();
       g_screen = (pin == PIN_MENU) ? SCREEN_HOME : SCREEN_FILES;
     }
+  } else if (g_screen == SCREEN_CLOCKSET) {
+    clockSetPress(pin);
+  } else if (g_screen == SCREEN_LINKHELP) {
+    g_screen = (pin == PIN_MENU) ? SCREEN_HOME : SCREEN_SETTINGS;
   } else if (g_screen == SCREEN_STATUS) {
     if (pin == PIN_UP || pin == PIN_DOWN || pin == PIN_CLICK) {
       g_statusPage = g_statusPage ? 0 : 1;  // Status <-> Link log
