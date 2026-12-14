@@ -106,7 +106,7 @@ struct PendingFetch {
   bool preexisting;  // was already on the phone before the pager connected
 };
 
-static const char* const FIRMWARE_VERSION = "v2.20";
+static const char* const FIRMWARE_VERSION = "v2.21";
 
 // One write to the phone's control point, carried out by the Bluetooth task.
 struct BleRequest {
@@ -3561,6 +3561,11 @@ static bool isGameScreen() {
 // either way. A sender keeps its recent messages and sends them again to a
 // pager that says hello without having seen them.
 static const int RADIO_TX_PIN = 40, RADIO_RX_PIN = 41;
+// A second place the radio's RXD wire may be soldered: the pad marked TXD on the
+// UART connector (IO43). The fob tries IO40 first, then this one, and remembers
+// which answered. It is for boards whose IO40 pad has been damaged.
+static const int RADIO_ALT_TX_PIN = 43;
+static int g_radioTxPin = RADIO_TX_PIN;
 static const int RADIO_TEXT_MAX = 140;
 static bool g_radioOn = false, g_radioFound = false;
 static uint16_t g_radioAddress = 0;
@@ -3724,6 +3729,38 @@ static bool radioCommand(const String& command, String* answer = nullptr, uint32
   return false;
 }
 
+// Opens the radio's serial port with the fob's "talk" line on the given pin.
+static void radioOpenPort(int txPin) {
+  static bool debugPortOff = false;
+  if (txPin == RADIO_ALT_TX_PIN && !debugPortOff) {         // that pad is also the USB debug output: silence it
+    Serial.flush();
+    Serial.end();
+    debugPortOff = true;
+  }
+  Serial1.end();
+  Serial1.begin(115200, SERIAL_8N1, RADIO_RX_PIN, txPin);
+  // Not pinMode(): on this core that would take the pin away from the serial port.
+  gpio_pullup_en((gpio_num_t)RADIO_RX_PIN);
+  g_radioTxPin = txPin;
+  delay(30);
+}
+
+// Asks the module to answer. A sleeping module wakes on any traffic and answers
+// "+MODE=0"; it can take a moment and lose the first command, so keep asking.
+static bool radioKnock(int attempts) {
+  bool found = false;
+  for (int attempt = 0; attempt < attempts && !found; attempt++) {
+    Serial1.print("\r\n");
+    delay(60 + attempt * 60);
+    found = radioCommand(attempt % 2 ? "AT+MODE=0" : "AT", nullptr, 400 + attempt * 100);
+  }
+  if (!found) {                                             // last resort: restart the module
+    String ready;
+    found = radioCommand("AT+RESET", &ready, 1500) && (delay(400), radioCommand("AT"));
+  }
+  return found;
+}
+
 static void radioSetOn(bool on) {
   g_radioOn = on;
   g_prefs.putBool("radio", on);
@@ -3736,23 +3773,17 @@ static void radioSetOn(bool on) {
   stayAwake(true);
   static bool serialUp = false;
   if (!serialUp) {                                          // open the serial port once only
-    Serial1.begin(115200, SERIAL_8N1, RADIO_RX_PIN, RADIO_TX_PIN);
-    // Not pinMode(): on this core that would take the pin away from the serial port.
-    gpio_pullup_en((gpio_num_t)RADIO_RX_PIN);
+    int saved = g_prefs.getUChar("radiotx", RADIO_TX_PIN);
+    radioOpenPort(saved == RADIO_ALT_TX_PIN ? RADIO_ALT_TX_PIN : RADIO_TX_PIN);
     serialUp = true;
-    delay(30);
   }
-  // A sleeping module wakes on any traffic and answers "+MODE=0"; it can take a
-  // moment and lose the first command, so keep asking for a few seconds.
-  g_radioFound = false;
-  for (int attempt = 0; attempt < 6 && !g_radioFound; attempt++) {
-    Serial1.print("\r\n");
-    delay(60 + attempt * 60);
-    g_radioFound = radioCommand(attempt % 2 ? "AT+MODE=0" : "AT", nullptr, 400 + attempt * 100);
-  }
-  if (!g_radioFound) {                                      // last resort: restart the module
-    String ready;
-    g_radioFound = radioCommand("AT+RESET", &ready, 1500) && (delay(400), radioCommand("AT"));
+  g_radioFound = radioKnock(6);
+  if (!g_radioFound) {                                      // no answer: the wire may be on the other pad
+    int first = g_radioTxPin, other = first == RADIO_TX_PIN ? RADIO_ALT_TX_PIN : RADIO_TX_PIN;
+    radioOpenPort(other);
+    g_radioFound = radioKnock(4);
+    if (g_radioFound) g_prefs.putUChar("radiotx", (uint8_t)other);
+    else radioOpenPort(first);                              // neither: go back to where it was
   }
   if (!g_radioFound) {
     g_radioNote = g_radioHeard.length() ? "Radio sent \"" + g_radioHeard + "\", not OK"
@@ -4120,7 +4151,7 @@ static void drawRadioDetails() {
   drawHeader("RADIO DETAILS", "EXIT = back");
   String rows[7][2] = {
     {"Name", g_radioName + "   number " + String(g_radioAddress)},
-    {"Radio", !g_radioOn ? String("Off") : g_radioFound ? "On  " + g_radioVersion.substring(0, 16) : String("Not found")},
+    {"Radio", !g_radioOn ? String("Off") : g_radioFound ? String(g_radioTxPin == RADIO_ALT_TX_PIN ? "On, UART pad  " : "On  ") + g_radioVersion.substring(0, 14) : String("Not found")},
     {"Last heard", g_radioRssi ? String(g_radioRssi) + " dBm   snr " + String(g_radioSnr) : String("Nothing yet")},
     {"Sent", String(g_radioTxCount) + "   confirmed " + String(g_radioOkCount) + (g_radioLastErr.length() ? "   " + g_radioLastErr : String(""))},
     {"Heard", String(g_radioRxCount) + "   unreadable " + String(g_radioJunkCount)},
