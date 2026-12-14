@@ -106,7 +106,7 @@ struct PendingFetch {
   bool preexisting;  // was already on the phone before the pager connected
 };
 
-static const char* const FIRMWARE_VERSION = "v2.19";
+static const char* const FIRMWARE_VERSION = "v2.20";
 
 // One write to the phone's control point, carried out by the Bluetooth task.
 struct BleRequest {
@@ -1897,8 +1897,8 @@ static void saveTodo() {
 static bool todoPress(int pin) {
   int count = (int)g_todo.size();
   if (count == 0) return false;
-  if (pin == PIN_UP && g_todoSel > 0) { g_todoSel--; return true; }
-  if (pin == PIN_DOWN && g_todoSel < count - 1) { g_todoSel++; return true; }
+  if (pin == PIN_UP && count > 0) { g_todoSel = g_todoSel > 0 ? g_todoSel - 1 : count - 1; return true; }   // lists loop round
+  if (pin == PIN_DOWN && count > 0) { g_todoSel = g_todoSel < count - 1 ? g_todoSel + 1 : 0; return true; }
   if (pin == PIN_CLICK) {
     g_todoDone[g_todoSel] = !g_todoDone[g_todoSel];
     saveTodo();
@@ -4179,8 +4179,8 @@ static void radioPress(int pin) {
     }
     return;
   }
-  if (pin == PIN_UP && g_radioSel > 0) g_radioSel--;
-  if (pin == PIN_DOWN && g_radioSel < RADIO_ROWS - 1) g_radioSel++;
+  if (pin == PIN_UP) g_radioSel = g_radioSel > 0 ? g_radioSel - 1 : max(0, (int)(RADIO_ROWS) - 1);      // past the top: round to the bottom
+  if (pin == PIN_DOWN) g_radioSel = g_radioSel < (int)(RADIO_ROWS) - 1 ? g_radioSel + 1 : 0;           // past the bottom: back to the top
   if (pin == PIN_EXIT) {
     openMainMenu();
     g_menuSel = 0;
@@ -4467,8 +4467,8 @@ static void writePress(int pin) {
   }
   if (g_wMode == W_PICK) {
     int rows = g_wCandCount + 1;
-    if (pin == PIN_UP && g_wSel > 0) g_wSel--;
-    if (pin == PIN_DOWN && g_wSel < rows - 1) g_wSel++;
+    if (pin == PIN_UP) g_wSel = g_wSel > 0 ? g_wSel - 1 : max(0, (int)(rows) - 1);      // past the top: round to the bottom
+    if (pin == PIN_DOWN) g_wSel = g_wSel < (int)(rows) - 1 ? g_wSel + 1 : 0;           // past the bottom: back to the top
     if (pin == PIN_EXIT) g_wMode = W_TYPE;
     if (pin == PIN_MENU) {                      // take back the last letter
       if (g_wSeqLen) g_wSeqLen--;
@@ -4490,8 +4490,8 @@ static void writePress(int pin) {
     return;
   }
   if (g_wMode == W_MENU) {
-    if (pin == PIN_UP && g_wSel > 0) g_wSel--;
-    if (pin == PIN_DOWN && g_wSel < WRITE_MENU_COUNT - 1) g_wSel++;
+    if (pin == PIN_UP) g_wSel = g_wSel > 0 ? g_wSel - 1 : max(0, (int)(WRITE_MENU_COUNT) - 1);      // past the top: round to the bottom
+    if (pin == PIN_DOWN) g_wSel = g_wSel < (int)(WRITE_MENU_COUNT) - 1 ? g_wSel + 1 : 0;           // past the bottom: back to the top
     if (pin == PIN_EXIT || pin == PIN_MENU) {       // leave; the draft is kept for next time
       g_screen = pin == PIN_MENU ? SCREEN_HOME : g_backTo;
       return;
@@ -4550,8 +4550,8 @@ static void writePress(int pin) {
   }
   if (g_wMode == W_PHRASES) {
     int count = (int)g_wPhrases.size();
-    if (pin == PIN_UP && g_wSel > 0) g_wSel--;
-    if (pin == PIN_DOWN && g_wSel < count - 1) g_wSel++;
+    if (pin == PIN_UP) g_wSel = g_wSel > 0 ? g_wSel - 1 : max(0, (int)(count) - 1);      // past the top: round to the bottom
+    if (pin == PIN_DOWN) g_wSel = g_wSel < (int)(count) - 1 ? g_wSel + 1 : 0;           // past the bottom: back to the top
     if (pin == PIN_EXIT || pin == PIN_MENU) { g_wMode = W_MENU; g_wSel = 1; g_wTop = 0; }
     if (pin == PIN_CLICK && count > 0) {
       writeParse(g_wPhrases[g_wSel]);
@@ -5361,8 +5361,8 @@ static bool onToolPress(int pin) {
     return true;
   }
   if (g_screen == SCREEN_TOOLS) {
-    if (pin == PIN_UP && g_toolsSel > 0) g_toolsSel--;
-    if (pin == PIN_DOWN && g_toolsSel < TOOLS_COUNT - 1) g_toolsSel++;
+    if (pin == PIN_UP) g_toolsSel = g_toolsSel > 0 ? g_toolsSel - 1 : max(0, (int)(TOOLS_COUNT) - 1);      // past the top: round to the bottom
+    if (pin == PIN_DOWN) g_toolsSel = g_toolsSel < (int)(TOOLS_COUNT) - 1 ? g_toolsSel + 1 : 0;           // past the bottom: back to the top
     if (pin == PIN_EXIT) {
       openMainMenu();
       g_menuSel = 6;
@@ -5382,8 +5382,8 @@ static bool onToolPress(int pin) {
   if (g_screen == SCREEN_WAYPOINTS) {
     int rows = g_waypointCount + 1;
     g_wpNote = "";
-    if (pin == PIN_UP && g_wpSel > 0) g_wpSel--;
-    if (pin == PIN_DOWN && g_wpSel < rows - 1) g_wpSel++;
+    if (pin == PIN_UP) g_wpSel = g_wpSel > 0 ? g_wpSel - 1 : max(0, (int)(rows) - 1);      // past the top: round to the bottom
+    if (pin == PIN_DOWN) g_wpSel = g_wpSel < (int)(rows) - 1 ? g_wpSel + 1 : 0;           // past the bottom: back to the top
     if (pin == PIN_EXIT) g_screen = g_backTo;
     if (pin == PIN_MENU) g_screen = SCREEN_HOME;
     if (pin == PIN_CLICK) {
@@ -5420,8 +5420,8 @@ static bool onToolPress(int pin) {
     return true;
   }
   if (g_screen == SCREEN_KNOTS) {
-    if (pin == PIN_UP && g_knotSel > 0) g_knotSel--;
-    if (pin == PIN_DOWN && g_knotSel < g_knotCount - 1) g_knotSel++;
+    if (pin == PIN_UP) g_knotSel = g_knotSel > 0 ? g_knotSel - 1 : max(0, (int)(g_knotCount) - 1);      // past the top: round to the bottom
+    if (pin == PIN_DOWN) g_knotSel = g_knotSel < (int)(g_knotCount) - 1 ? g_knotSel + 1 : 0;           // past the bottom: back to the top
     if (pin == PIN_EXIT) g_screen = g_backTo;
     if (pin == PIN_MENU) g_screen = SCREEN_HOME;
     if (pin == PIN_CLICK && g_knotCount > 0) {
@@ -5431,8 +5431,8 @@ static bool onToolPress(int pin) {
     return true;
   }
   if (g_screen == SCREEN_GAMES) {
-    if (pin == PIN_UP && g_gamesSel > 0) g_gamesSel--;
-    if (pin == PIN_DOWN && g_gamesSel < GAMES_COUNT - 1) g_gamesSel++;
+    if (pin == PIN_UP) g_gamesSel = g_gamesSel > 0 ? g_gamesSel - 1 : max(0, (int)(GAMES_COUNT) - 1);      // past the top: round to the bottom
+    if (pin == PIN_DOWN) g_gamesSel = g_gamesSel < (int)(GAMES_COUNT) - 1 ? g_gamesSel + 1 : 0;           // past the bottom: back to the top
     if (pin == PIN_EXIT) g_screen = SCREEN_TOOLS;
     if (pin == PIN_MENU) g_screen = SCREEN_HOME;
     if (pin == PIN_CLICK) {
@@ -6273,8 +6273,8 @@ static void onPress(int pin) {
     if (pin == PIN_EXIT) g_screen = SCREEN_FILES;
     if (pin == PIN_MENU) g_screen = SCREEN_HOME;
   } else if (g_screen == SCREEN_MENU) {
-    if (pin == PIN_UP && g_menuSel > 0) g_menuSel--;
-    if (pin == PIN_DOWN && g_menuSel < MAIN_MENU_COUNT - 1) g_menuSel++;
+    if (pin == PIN_UP) g_menuSel = g_menuSel > 0 ? g_menuSel - 1 : max(0, (int)(MAIN_MENU_COUNT) - 1);      // past the top: round to the bottom
+    if (pin == PIN_DOWN) g_menuSel = g_menuSel < (int)(MAIN_MENU_COUNT) - 1 ? g_menuSel + 1 : 0;           // past the bottom: back to the top
     if (pin == PIN_EXIT || pin == PIN_MENU) g_screen = SCREEN_HOME;
     if (pin == PIN_CLICK) {
       if (g_menuSel == 0) {
@@ -6305,8 +6305,8 @@ static void onPress(int pin) {
     }
   } else if (g_screen == SCREEN_GROUP) {
     int& sel = g_groupSel[g_group];
-    if (pin == PIN_UP && sel > 0) sel--;
-    if (pin == PIN_DOWN && sel < GROUP_COUNTS[g_group] - 1) sel++;
+    if (pin == PIN_UP) sel = sel > 0 ? sel - 1 : max(0, (int)(GROUP_COUNTS[g_group]) - 1);      // past the top: round to the bottom
+    if (pin == PIN_DOWN) sel = sel < (int)(GROUP_COUNTS[g_group]) - 1 ? sel + 1 : 0;           // past the bottom: back to the top
     if (pin == PIN_MENU) g_screen = SCREEN_HOME;
     if (pin == PIN_EXIT) {
       openMainMenu();
@@ -6333,8 +6333,8 @@ static void onPress(int pin) {
   } else if (g_screen == SCREEN_LIBRARY) {
     int count = libraryCount();
     int& sel = g_libSel[g_libLevel];
-    if (pin == PIN_UP && sel > 0) sel--;
-    if (pin == PIN_DOWN && sel < count - 1) sel++;
+    if (pin == PIN_UP) sel = sel > 0 ? sel - 1 : max(0, (int)(count) - 1);      // past the top: round to the bottom
+    if (pin == PIN_DOWN) sel = sel < (int)(count) - 1 ? sel + 1 : 0;           // past the bottom: back to the top
     if (pin == PIN_CLICK && count > 0) onLibrarySelect();
     if (pin == PIN_MENU) openMainMenu();
     if (pin == PIN_EXIT) {
@@ -6393,8 +6393,8 @@ static void onPress(int pin) {
     if (pin == PIN_EXIT) g_screen = SCREEN_HOME;
     if (pin != PIN_MENU && pin != PIN_EXIT) return;  // the phone's reply redraws the screen
   } else if (g_screen == SCREEN_LIST) {
-    if (pin == PIN_UP && g_sel > 0) g_sel--;
-    if (pin == PIN_DOWN && g_sel < (int)g_notes.size() - 1) g_sel++;
+    if (pin == PIN_UP) g_sel = g_sel > 0 ? g_sel - 1 : max(0, (int)((int)g_notes.size()) - 1);      // past the top: round to the bottom
+    if (pin == PIN_DOWN) g_sel = g_sel < (int)((int)g_notes.size()) - 1 ? g_sel + 1 : 0;           // past the bottom: back to the top
     if (pin == PIN_CLICK) openDetail(g_sel);
     if (pin == PIN_MENU) openMainMenu();
     if (pin == PIN_EXIT) g_screen = SCREEN_HOME;
@@ -6416,8 +6416,8 @@ static void onPress(int pin) {
     return;  // buttons do nothing while firmware installs
   } else if (g_screen == SCREEN_FILES) {
     int count = (int)g_fileNames.size();
-    if (pin == PIN_UP && g_fileSel > 0) g_fileSel--;
-    if (pin == PIN_DOWN && g_fileSel < count - 1) g_fileSel++;
+    if (pin == PIN_UP) g_fileSel = g_fileSel > 0 ? g_fileSel - 1 : max(0, (int)(count) - 1);      // past the top: round to the bottom
+    if (pin == PIN_DOWN) g_fileSel = g_fileSel < (int)(count) - 1 ? g_fileSel + 1 : 0;           // past the bottom: back to the top
     if (pin == PIN_CLICK && count > 0) {
       if (g_fileNames[g_fileSel].endsWith(".cards")) {
         if (openDeck(g_fileNames[g_fileSel])) g_screen = SCREEN_DECK;
@@ -6451,8 +6451,8 @@ static void onPress(int pin) {
       g_statusPage = 0;
     }
   } else {
-    if (pin == PIN_UP && g_settingsSel > 0) g_settingsSel--;
-    if (pin == PIN_DOWN && g_settingsSel < SETTINGS_COUNT - 1) g_settingsSel++;
+    if (pin == PIN_UP) g_settingsSel = g_settingsSel > 0 ? g_settingsSel - 1 : max(0, (int)(SETTINGS_COUNT) - 1);      // past the top: round to the bottom
+    if (pin == PIN_DOWN) g_settingsSel = g_settingsSel < (int)(SETTINGS_COUNT) - 1 ? g_settingsSel + 1 : 0;           // past the bottom: back to the top
     if (pin == PIN_CLICK) onSettingsSelect();
     if (pin == PIN_EXIT || pin == PIN_MENU) g_screen = SCREEN_HOME;
   }
