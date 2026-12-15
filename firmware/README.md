@@ -85,3 +85,4 @@ image at `0x0` wipes them.
 - v2.20: every list loops. Scrolling down past the last row returns to the first, and up past the first goes to the last.
 - v2.21: the radio's RXD wire can go to the TXD pad of the UART connector (IO43) instead of IO40, for a board whose IO40 pad is damaged. The fob tries IO40 first, then the UART pad, and remembers which one answered. Radio > Details shows "UART pad" when that one is in use.
 - v2.22: with Flip screen on, the wheel is flipped too, so rolling it toward the top of the screen still moves up.
+- v2.23: the clock survives a flat battery. The last known time is saved, and after a power cut the clock carries on from there (behind by however long the fob was dead) until a phone or Set clock corrects it. The home screen says "check clock" until then.

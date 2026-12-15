@@ -106,7 +106,7 @@ struct PendingFetch {
   bool preexisting;  // was already on the phone before the pager connected
 };
 
-static const char* const FIRMWARE_VERSION = "v2.22";
+static const char* const FIRMWARE_VERSION = "v2.23";
 
 // One write to the phone's control point, carried out by the Bluetooth task.
 struct BleRequest {
@@ -1487,6 +1487,29 @@ static void civilFromDays(int64_t z, int& y, int& m, int& d) {
   y = (int)(yoe + era * 400) + (m <= 2);
 }
 
+// The chip has no clock battery, so a flat battery wipes the time. The last known time
+// is kept in permanent storage; after a power cut the clock restarts from there. It will
+// be behind by however long the fob was dead, until a phone or Set clock corrects it.
+static bool g_timeGuess = false;                     // running from the saved time, not yet corrected
+static RTC_DATA_ATTR uint8_t g_timeGuessKept = 0;    // the same, kept through sleep
+static RTC_DATA_ATTR int64_t g_clockSavedAt = 0;
+static const int64_t CLOCK_SANE = 1700000000LL;      // late 2023: anything earlier is not a real time
+
+static void saveClock(bool force) {
+  if (!g_timeKnown) return;
+  int64_t t = g_timeBase + (uint32_t)(millis() - g_timeBaseMs) / 1000;
+  if (!force && t - g_clockSavedAt < 600 && t >= g_clockSavedAt) return;   // at most every ten minutes, to spare the storage
+  g_prefs.putLong64("clock", t);
+  g_clockSavedAt = t;
+}
+
+static void clockCorrected() {
+  bool wasGuess = g_timeGuess;
+  g_timeGuess = false;
+  g_timeGuessKept = 0;
+  saveClock(wasGuess);
+}
+
 // The phone sends: year (2 bytes), month, day, hour, minute, second, ...
 static void setTimeFromPhone(const uint8_t* d, size_t len) {
   if (len < 7) return;
@@ -1495,6 +1518,7 @@ static void setTimeFromPhone(const uint8_t* d, size_t len) {
   g_timeBase = daysFromCivil(year, d[2], d[3]) * 86400LL + d[4] * 3600 + d[5] * 60 + d[6];
   g_timeBaseMs = millis();
   g_timeKnown = true;
+  clockCorrected();
 }
 
 struct ClockNow {
@@ -2002,6 +2026,7 @@ static void drawHome() {
   // phone is actually in the middle of linking; otherwise this is a clock.
   bool offline = !g_connected && !g_ancsReady;
   String right = offline ? offlineBadge() : linkStatus();
+  if (offline && g_timeGuess && !right.length()) right = "check clock";   // lost power: the time may be behind
   if (g_ancsReady && g_phoneBattery >= 0) right = "iPhone " + String(g_phoneBattery) + "%";
   drawHeader("INKFOB", right);
   g_canvas.setTextColor(1);
@@ -5798,6 +5823,8 @@ static void clockSetSave() {
   g_timeBaseMs = millis();
   g_timeKnown = true;
   g_homeMinute = -1;
+  g_timeGuess = true;                                  // so the corrected time is saved straight away
+  clockCorrected();
 }
 
 static void clockSetPress(int pin) {
@@ -6615,6 +6642,8 @@ static void enterSleep(bool drawFace) {
   }
 
   // Keep the clock running through the sleep.
+  saveClock(false);
+  g_timeGuessKept = g_timeGuess;
   g_rtc.timeValid = g_timeKnown;
   if (g_timeKnown) {
     struct timeval tv = {};
@@ -6802,6 +6831,21 @@ void setup() {
     g_timeBase = tv.tv_sec;
     g_timeBaseMs = millis();
     g_timeKnown = true;
+    g_timeGuess = g_timeGuessKept;
+  } else if (!g_fromSleep) {
+    struct timeval tv = {};
+    gettimeofday(&tv, nullptr);
+    int64_t saved = g_prefs.getLong64("clock", 0);
+    if (g_rtc.timeValid && tv.tv_sec > CLOCK_SANE) {   // a restart with power still on: the chip's clock kept going
+      g_timeBase = tv.tv_sec;
+      g_timeGuess = g_timeGuessKept;
+      g_timeKnown = true;
+    } else if (saved > CLOCK_SANE) {                   // power was lost: carry on from the last saved time
+      g_timeBase = saved;
+      g_timeGuess = true;
+      g_timeKnown = true;
+    }
+    g_timeBaseMs = millis();
   }
 
   // A quiet phone check leaves the screen alone unless something turns up.
