@@ -106,7 +106,7 @@ struct PendingFetch {
   bool preexisting;  // was already on the phone before the pager connected
 };
 
-static const char* const FIRMWARE_VERSION = "v2.21";
+static const char* const FIRMWARE_VERSION = "v2.22";
 
 // One write to the phone's control point, carried out by the Bluetooth task.
 struct BleRequest {
@@ -6499,6 +6499,8 @@ static void serviceButtons() {
       wakeScreen();  // the press only wakes the screen
       continue;
     }
+    // With the screen flipped the fob is held the other way up, so the wheel turns the other way too.
+    if (g_flip) pin = pin == PIN_UP ? PIN_DOWN : pin == PIN_DOWN ? PIN_UP : pin;
     onPress(pin);
   }
 }

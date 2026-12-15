@@ -84,3 +84,4 @@ image at `0x0` wipes them.
 - v2.19: the Radio section is tidied. Its main screen is six plain rows in one font (Messages, New message, Send a ping, To, Radio, Details); the signal figures and counters moved to a Details screen; and the inbox is now one conversation of speech bubbles, received on the left and sent on the right with who has seen each.
 - v2.20: every list loops. Scrolling down past the last row returns to the first, and up past the first goes to the last.
 - v2.21: the radio's RXD wire can go to the TXD pad of the UART connector (IO43) instead of IO40, for a board whose IO40 pad is damaged. The fob tries IO40 first, then the UART pad, and remembers which one answered. Radio > Details shows "UART pad" when that one is in use.
+- v2.22: with Flip screen on, the wheel is flipped too, so rolling it toward the top of the screen still moves up.
